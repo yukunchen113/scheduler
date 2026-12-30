@@ -2,6 +2,7 @@ const vscode = require('vscode');
 const cp = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const https = require('https');
 
 let outputChannel;
 
@@ -660,6 +661,29 @@ function activate(context) {
             openCommutePlannerPanel(context, document);
         })
     );
+
+    // Command: plex.setRoutesApiKey
+    context.subscriptions.push(
+        vscode.commands.registerCommand('plex.setRoutesApiKey', async () => {
+            const currentConfig = getPlexConfig();
+            const currentKey = currentConfig.routes?.api_key || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_ROUTES_API_KEY || '';
+            const masked = currentKey ? currentKey.slice(0, 6) + '...' + currentKey.slice(-4) : '';
+            const key = await vscode.window.showInputBox({
+                prompt: "Enter your Google Maps / Routes API Key (Routes API enabled on GCP)",
+                value: currentKey,
+                password: true,
+                placeHolder: currentKey ? `Current: ${masked}` : "AIzaSy..."
+            });
+            if (key !== undefined) {
+                savePlexRoutesApiKey(key.trim());
+                vscode.window.showInformationMessage("Plex: Google Routes API key saved!");
+                const doc = vscode.window.activeTextEditor?.document;
+                if (activeCommutePanel && doc) {
+                    sendInitDataToWebview(doc);
+                }
+            }
+        })
+    );
 }
 
 let activeCommutePanel = null;
@@ -699,6 +723,107 @@ function savePlexLocation(name, address) {
     } catch (e) {
         console.error("Failed to save location to config.json:", e);
     }
+}
+
+function savePlexRoutesApiKey(apiKey) {
+    const configDir = process.env.PLEX_CONFIG_DIR || path.join(process.env.HOME || process.env.USERPROFILE, '.config', 'plex');
+    const configFile = path.join(configDir, 'config.json');
+    let cfg = {};
+    if (fs.existsSync(configFile)) {
+        try {
+            cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+        } catch (e) {
+            cfg = {};
+        }
+    }
+    if (!cfg.routes) {
+        cfg.routes = {};
+    }
+    cfg.routes.api_key = apiKey || null;
+    try {
+        fs.mkdirSync(configDir, { recursive: true });
+        fs.writeFileSync(configFile, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    } catch (e) {
+        console.error("Failed to save routes API key to config.json:", e);
+    }
+}
+
+function loadRoutesCache() {
+    const configDir = process.env.PLEX_CONFIG_DIR || path.join(process.env.HOME || process.env.USERPROFILE, '.config', 'plex');
+    const cacheFile = path.join(configDir, 'routes_cache.json');
+    if (fs.existsSync(cacheFile)) {
+        try {
+            return JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+        } catch (e) {
+            return {};
+        }
+    }
+    return {};
+}
+
+function saveRoutesCache(cache) {
+    const configDir = process.env.PLEX_CONFIG_DIR || path.join(process.env.HOME || process.env.USERPROFILE, '.config', 'plex');
+    const cacheFile = path.join(configDir, 'routes_cache.json');
+    try {
+        fs.mkdirSync(configDir, { recursive: true });
+        fs.writeFileSync(cacheFile, JSON.stringify(cache, null, 2), 'utf8');
+    } catch (e) {}
+}
+
+function fetchGoogleRouteDuration(originAddr, destAddr, mode, apiKey) {
+    return new Promise((resolve, reject) => {
+        if (!apiKey) {
+            return reject(new Error("No API key"));
+        }
+        const googleModes = {
+            drive: "DRIVE",
+            transit: "TRANSIT",
+            bike: "BICYCLE",
+            walk: "WALK"
+        };
+        const gMode = googleModes[mode] || "DRIVE";
+        const payload = JSON.stringify({
+            origin: { address: originAddr },
+            destination: { address: destAddr },
+            travelMode: gMode,
+            ...(mode === 'drive' ? { routingPreference: "TRAFFIC_AWARE" } : {})
+        });
+
+        const req = https.request('https://routes.googleapis.com/directions/v2:computeRoutes', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': apiKey,
+                'X-Goog-FieldMask': 'routes.duration,routes.distanceMeters'
+            },
+            timeout: 6000
+        }, (res) => {
+            let data = '';
+            res.on('data', chunk => data += chunk);
+            res.on('end', () => {
+                try {
+                    const parsed = JSON.parse(data);
+                    if (parsed.routes && parsed.routes.length > 0) {
+                        const durStr = parsed.routes[0].duration || '0s';
+                        const durSec = parseInt(durStr.replace('s', ''), 10) || 0;
+                        const rawMin = Math.max(1, Math.ceil(durSec / 60));
+                        const distanceMeters = parsed.routes[0].distanceMeters || 0;
+                        resolve({ rawMinutes: rawMin, distanceMeters, isLive: true });
+                    } else if (parsed.error) {
+                        reject(new Error(parsed.error.message || "Google Routes API error"));
+                    } else {
+                        reject(new Error("No routes returned"));
+                    }
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        });
+
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+    });
 }
 
 function parseDailyPlanFromContent(text) {
@@ -890,13 +1015,80 @@ function openCommutePlannerPanel(context, document) {
                     }
                     break;
                 }
+                case 'fetchRoute': {
+                    if (message.originAddr && message.destAddr) {
+                        handleFetchRoute(message);
+                    }
+                    break;
+                }
+                case 'promptApiKey': {
+                    vscode.commands.executeCommand('plex.setRoutesApiKey');
+                    break;
+                }
             }
         }, null, context.subscriptions);
     }
 
-    function sendInitDataToWebview(doc) {
-        if (!activeCommutePanel) return;
+    async function handleFetchRoute(msg) {
+        const { fromLoc, toLoc, originAddr, destAddr, mode, id } = msg;
         const config = getPlexConfig();
+        const apiKey = config.routes?.api_key || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_ROUTES_API_KEY;
+        const cacheKey = `${originAddr}::${destAddr}::${mode}`;
+        const cache = loadRoutesCache();
+
+        if (cache[cacheKey]) {
+            if (activeCommutePanel) {
+                activeCommutePanel.webview.postMessage({
+                    command: 'routeCalculated',
+                    id,
+                    fromLoc,
+                    toLoc,
+                    mode,
+                    rawMinutes: cache[cacheKey].raw_minutes,
+                    distanceMeters: cache[cacheKey].distanceMeters,
+                    isLive: cache[cacheKey].is_live
+                });
+            }
+            return;
+        }
+
+        if (apiKey) {
+            try {
+                outputChannel.appendLine(`[Plex Routes] Fetching live Google route: ${originAddr} -> ${destAddr} (${mode})`);
+                const res = await fetchGoogleRouteDuration(originAddr, destAddr, mode, apiKey);
+                cache[cacheKey] = {
+                    raw_minutes: res.rawMinutes,
+                    distanceMeters: res.distanceMeters,
+                    timestamp: new Date().toISOString(),
+                    is_live: true
+                };
+                saveRoutesCache(cache);
+                if (activeCommutePanel) {
+                    activeCommutePanel.webview.postMessage({
+                        command: 'routeCalculated',
+                        id,
+                        fromLoc,
+                        toLoc,
+                        mode,
+                        rawMinutes: res.rawMinutes,
+                        distanceMeters: res.distanceMeters,
+                        isLive: true
+                    });
+                }
+                outputChannel.appendLine(`[Plex Routes] ✓ Google duration: ${res.rawMinutes}m (${res.distanceMeters}m)`);
+                return;
+            } catch (err) {
+                outputChannel.appendLine(`[Plex Routes Error] ${err.message}`);
+                vscode.window.showWarningMessage(`Google Routes API: ${err.message}. Using offline estimation.`);
+            }
+        }
+    }
+
+    function sendInitDataToWebview(doc) {
+        if (!activeCommutePanel || !doc) return;
+        const config = getPlexConfig();
+        const apiKey = config.routes?.api_key || process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_ROUTES_API_KEY;
+        const cache = loadRoutesCache();
         const parsed = parseDailyPlanFromContent(doc.getText());
         activeCommutePanel.webview.postMessage({
             command: 'init',
@@ -906,7 +1098,9 @@ function openCommutePlannerPanel(context, document) {
             planItems: parsed.planItems,
             configLocations: config.locations || {},
             bufferFactor: config.routes?.buffer_multiplier || 1.25,
-            defaultMode: config.routes?.default_mode || 'drive'
+            defaultMode: config.routes?.default_mode || 'drive',
+            hasApiKey: !!apiKey,
+            cachedRoutes: cache
         });
     }
 

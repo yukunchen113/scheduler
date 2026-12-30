@@ -11,6 +11,7 @@ A unified setup command for Plex:
 
 import argparse
 import getpass
+import json
 import os
 import shutil
 import subprocess

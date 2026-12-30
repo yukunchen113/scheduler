@@ -213,6 +213,23 @@ def test_timing_task_area_changes(str_input: str, str_output: str) -> None:
             "\t7:30-7:43:\tasdf dasf |fgxp:0| (13)\t\n"
             "\t7:43-7:55:\tasdf dasf as d |fgxp2:0| (12)\t\n",
         ),
+        # bulleted comments under non-timing headers
+        (
+            # Input:
+            "asdf dasf |fgxp| [13]\n\n"
+            "Goals:\n"
+            "- bullet 1\n"
+            "\t- nested bullet\n"
+            "-------------\n\n"
+            "\t7:30-7:43:\tasdf dasf |fgxp:0| (13)\t\n",
+            # Output:
+            "asdf dasf |fgxp| [13]\n\n"
+            "Goals:\n"
+            "- bullet 1\n"
+            "\t- nested bullet\n"
+            "-------------\n\n"
+            "\t7:30-7:43:\tasdf dasf |fgxp:0| (13)\t\n",
+        ),
     ],
 )
 def test_timing_invariance_changes(str_input: str, str_output: str) -> None:

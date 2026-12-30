@@ -216,15 +216,16 @@ def get_timing_from_indexed_lines(
             # splitter
             break
         elif re.match(r"(?:\t+)?-\s.*", line) or not line.strip():
-            if subtiming_lines is None:
-                subtiming_lines = {}
-            new_line = None
-            if line.startswith("- "):
-                new_line = line[2:]
-            elif line.startswith("\t") or line.startswith("-"):
-                new_line = line[1:]
-            if new_line is not None:
-                subtiming_lines[lidx] = TRANSFORM.replace(line, new_line)
+            if timing_config is not None:
+                if subtiming_lines is None:
+                    subtiming_lines = {}
+                new_line = None
+                if line.startswith("- "):
+                    new_line = line[2:]
+                elif line.startswith("\t") or line.startswith("-"):
+                    new_line = line[1:]
+                if new_line is not None:
+                    subtiming_lines[lidx] = TRANSFORM.replace(line, new_line)
         else:
             # construct prev timing
             if timing_config is not None:
@@ -276,6 +277,7 @@ def get_timing_from_indexed_lines(
                 )
             else:
                 timing_config = None
+                subtiming_lines = None
 
     # construct last timing
     if timing_config is not None:

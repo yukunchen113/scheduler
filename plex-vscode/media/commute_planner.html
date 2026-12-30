@@ -72,7 +72,10 @@
             <button onclick="changeDefaultTransport('walk')" id="def-btn-walk" title="Walk" class="px-1.5 py-0.5 rounded text-xs transition text-[#858585] hover:text-white hover:bg-[#252528]">🚶</button>
           </div>
         </div>
-        <span class="text-emerald-400">auto-eval: on</span>
+        <div id="routes-api-badge" class="px-2 py-0.5 rounded text-[10px] flex items-center space-x-1 cursor-pointer bg-amber-950/50 border border-amber-500/30 hover:border-amber-400 transition" onclick="promptApiKey()" title="Click to configure Google Maps / Routes API Key">
+          <span id="routes-api-dot" class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+          <span id="routes-api-text" class="text-amber-300 font-medium">Offline (+ Add Google Key)</span>
+        </div>
       </div>
     </div>
 
@@ -175,6 +178,9 @@
     let isInitializedFromExtension = false;
     let syncDebounceTimer = null;
     let userHasMadeChanges = false;
+    let hasApiKey = false;
+    let liveRoutesCache = {};
+    const pendingRouteRequests = new Set();
 
     let bufferFactor = 1.25;
     let defaultTransportMode = 'drive';
@@ -183,6 +189,32 @@
     let currentMapInstance = null;
     let draggedIndex = null;
     let boundaryWarningTimeout = null;
+
+    function promptApiKey() {
+      if (vscodeApi) {
+        vscodeApi.postMessage({ command: "promptApiKey" });
+      }
+    }
+
+    function updateApiStatusBadge() {
+      const badge = document.getElementById('routes-api-badge');
+      const dot = document.getElementById('routes-api-dot');
+      const txt = document.getElementById('routes-api-text');
+      if (!badge || !dot || !txt) return;
+      if (hasApiKey) {
+        badge.className = "px-2 py-0.5 rounded text-[10px] flex items-center space-x-1 cursor-pointer bg-emerald-950/60 border border-emerald-500/40 hover:border-emerald-400 transition";
+        dot.className = "w-1.5 h-1.5 rounded-full bg-emerald-400";
+        txt.className = "text-emerald-300 font-medium";
+        txt.innerText = "Google Routes: Active";
+        badge.title = "Live Google Routes API with real-time traffic active. Click to update key.";
+      } else {
+        badge.className = "px-2 py-0.5 rounded text-[10px] flex items-center space-x-1 cursor-pointer bg-amber-950/50 border border-amber-500/30 hover:border-amber-400 transition";
+        dot.className = "w-1.5 h-1.5 rounded-full bg-amber-400";
+        txt.className = "text-amber-300 font-medium";
+        txt.innerText = "Offline (+ Add Google Key)";
+        badge.title = "Click to set your Google Maps / Routes API Key for live traffic & transit times";
+      }
+    }
 
     // Supported Transportation Types & Factors
     const transportModes = {
@@ -320,6 +352,13 @@
           defaultTransportMode = message.defaultMode;
           updateDefaultModeButtons();
         }
+        if (message.hasApiKey !== undefined) {
+          hasApiKey = message.hasApiKey;
+          updateApiStatusBadge();
+        }
+        if (message.cachedRoutes) {
+          liveRoutesCache = Object.assign({}, liveRoutesCache, message.cachedRoutes);
+        }
         if (message.configLocations) {
           for (const [k, v] of Object.entries(message.configLocations)) {
             presetLocations[k] = { address: v, lat: 40.7306, lng: -73.9922 };
@@ -363,6 +402,23 @@
 
         userHasMadeChanges = false; // Reset to false on load
         renderEditor();
+      } else if (message.command === "routeCalculated") {
+        const { fromLoc, toLoc, mode, rawMinutes, isLive, id } = message;
+        const originAddr = presetLocations[fromLoc]?.address || fromLoc;
+        const destAddr = presetLocations[toLoc]?.address || toLoc;
+        const cacheKey1 = `${originAddr}::${destAddr}::${mode}`;
+        const cacheKey2 = `${fromLoc}::${toLoc}::${mode}`;
+        liveRoutesCache[cacheKey1] = { raw_minutes: rawMinutes, is_live: isLive };
+        liveRoutesCache[cacheKey2] = { raw_minutes: rawMinutes, is_live: isLive };
+
+        const item = scheduleItems.find(i => i.id === id || (i.fromLoc === fromLoc && i.toLoc === toLoc && i.mode === mode));
+        if (item) {
+          const buffered = Math.round(rawMinutes * bufferFactor);
+          item.duration = Math.max(5, Math.ceil(buffered / 5) * 5);
+          item.isLive = isLive;
+          userHasMadeChanges = true;
+          renderEditor();
+        }
       }
     });
 
@@ -371,8 +427,36 @@
       vscodeApi.postMessage({ command: "ready" });
     }
 
-    function getCommuteMinutes(fromLoc, toLoc, mode = 'drive') {
+    function getCommuteMinutes(fromLoc, toLoc, mode = 'drive', itemId = null) {
       if (!fromLoc || !toLoc || fromLoc === toLoc) return 0;
+
+      const originAddr = presetLocations[fromLoc]?.address || fromLoc;
+      const destAddr = presetLocations[toLoc]?.address || toLoc;
+      const cacheKey1 = `${originAddr}::${destAddr}::${mode}`;
+      const cacheKey2 = `${fromLoc}::${toLoc}::${mode}`;
+      const cached = liveRoutesCache[cacheKey1] || liveRoutesCache[cacheKey2];
+
+      if (cached && cached.raw_minutes) {
+        const buffered = Math.round(cached.raw_minutes * bufferFactor);
+        return Math.max(5, Math.ceil(buffered / 5) * 5);
+      }
+
+      // If we have an API key and haven't queried yet, request live Google Route
+      const reqId = `${originAddr}->${destAddr}:${mode}`;
+      if (hasApiKey && vscodeApi && originAddr && destAddr && !pendingRouteRequests.has(reqId)) {
+        pendingRouteRequests.add(reqId);
+        vscodeApi.postMessage({
+          command: "fetchRoute",
+          id: itemId,
+          fromLoc,
+          toLoc,
+          originAddr,
+          destAddr,
+          mode
+        });
+      }
+
+      // Offline baseline calculation
       const key = `${fromLoc}-${toLoc}`;
       const revKey = `${toLoc}-${fromLoc}`;
       const rawDrive = travelTimes[key] || travelTimes[revKey] || 20;
@@ -449,6 +533,7 @@
         task.address = addr;
         if (vscodeApi) { vscodeApi.postMessage({ command: "savePreset", name: locName, address: addr }); }
       }
+      userHasMadeChanges = true;
       expandedLineId = null;
       reconcileSchedule();
       renderEditor();
@@ -479,6 +564,7 @@
         task.location = null;
         task.address = null;
       }
+      userHasMadeChanges = true;
       if (expandedLineId === taskId) expandedLineId = null;
       reconcileSchedule();
       renderEditor();
@@ -492,7 +578,10 @@
       const curIdx = modeKeys.indexOf(item.mode);
       const nextMode = modeKeys[(curIdx + 1) % modeKeys.length];
       item.mode = nextMode;
+      item.duration = null;
+      userHasMadeChanges = true;
       commutePreferences[`${item.originId}-${item.destId}`] = { mode: nextMode };
+      commutePreferences[`${item.fromLoc}-${item.toLoc}`] = { mode: nextMode };
       renderEditor();
     }
 
@@ -554,6 +643,7 @@
                 const tmp = rawTasks[rawA]; rawTasks[rawA] = rawTasks[rawB]; rawTasks[rawB] = tmp;
                 reconcileSchedule();
                 activeIndex = scheduleItems.findIndex(i => i.type === 'task' && i.taskRef.id === taskId);
+                userHasMadeChanges = true;
                 renderEditor();
                 return true;
               }
@@ -562,6 +652,7 @@
               const pair = scheduleItems.splice(idx - 1, 2);
               scheduleItems.splice(aboveCommuteIdx, 0, ...pair);
               activeIndex = aboveCommuteIdx + 1;
+              userHasMadeChanges = true;
               renderEditor();
               return true;
             }
@@ -575,6 +666,7 @@
               const tmp = rawTasks[rawA]; rawTasks[rawA] = rawTasks[rawB]; rawTasks[rawB] = tmp;
               reconcileSchedule();
               activeIndex = scheduleItems.findIndex(i => i.type === 'task' && i.taskRef.id === taskId);
+              userHasMadeChanges = true;
               renderEditor();
               return true;
             }
@@ -598,6 +690,7 @@
                 const tmp = rawTasks[rawA]; rawTasks[rawA] = rawTasks[rawB]; rawTasks[rawB] = tmp;
                 reconcileSchedule();
                 activeIndex = scheduleItems.findIndex(i => i.type === 'task' && i.taskRef.id === taskId);
+                userHasMadeChanges = true;
                 renderEditor();
                 return true;
               }
@@ -606,6 +699,7 @@
               const pair = scheduleItems.splice(idx, 2);
               scheduleItems.splice(idx + 1, 0, ...pair);
               activeIndex = idx + 1;
+              userHasMadeChanges = true;
               renderEditor();
               return true;
             }
@@ -619,6 +713,7 @@
               const tmp = rawTasks[rawA]; rawTasks[rawA] = rawTasks[rawB]; rawTasks[rawB] = tmp;
               reconcileSchedule();
               activeIndex = scheduleItems.findIndex(i => i.type === 'task' && i.taskRef.id === taskId);
+              userHasMadeChanges = true;
               renderEditor();
               return true;
             }
@@ -630,6 +725,7 @@
         scheduleItems[idx] = targetItem;
         scheduleItems[targetIdx] = curItem;
         activeIndex = targetIdx;
+        userHasMadeChanges = true;
         renderEditor();
         return true;
       }
@@ -650,6 +746,7 @@
         scheduleItems[idx] = targetItem;
         scheduleItems[targetIdx] = curItem;
         activeIndex = targetIdx;
+        userHasMadeChanges = true;
         renderEditor();
         return true;
       }
@@ -665,30 +762,27 @@
 
     function changeBuffer(val) {
       bufferFactor = parseFloat(val);
+      scheduleItems.forEach(i => { if (i.type === 'commute') i.duration = null; });
+      userHasMadeChanges = true;
       renderEditor();
     }
 
     function changeDefaultTransport(val) {
       defaultTransportMode = val;
-      modeKeys.forEach(k => {
-        const btn = document.getElementById(`def-btn-${k}`);
-        if (btn) {
-          if (k === val) {
-            btn.className = "px-1.5 py-0.5 rounded text-xs transition bg-[#007acc] text-white";
-          } else {
-            btn.className = "px-1.5 py-0.5 rounded text-xs transition text-[#858585] hover:text-white hover:bg-[#252528]";
-          }
-        }
-      });
+      userHasMadeChanges = true;
+      updateDefaultModeButtons();
       renderEditor();
     }
 
     function setTaskTransport(taskId, mode, event) {
       if (event) event.stopPropagation();
+      userHasMadeChanges = true;
       const commute = scheduleItems.find(i => i.type === 'commute' && (i.destId === taskId || i.originId === taskId));
       if (commute) {
         commute.mode = mode;
+        commute.duration = null;
         commutePreferences[`${commute.originId}-${commute.destId}`] = { mode };
+        commutePreferences[`${commute.fromLoc}-${commute.toLoc}`] = { mode };
       } else {
         defaultTransportMode = mode;
       }
@@ -773,8 +867,8 @@
 
         // CASE 1: Commute Line Item (Moveable within boundaries)
         if (item.type === 'commute') {
-          const commuteTime = getCommuteMinutes(item.fromLoc, item.toLoc, item.mode);
-          totalCommute += commuteTime;
+          const commuteTime = item.duration || getCommuteMinutes(item.fromLoc, item.toLoc, item.mode, item.id);
+          totalCommute += parseInt(commuteTime) || 0;
           commuteCount++;
           activeSegments.push({ from: item.fromLoc, to: item.toLoc, time: commuteTime, mode: item.mode });
 
@@ -829,7 +923,7 @@
             <span class="text-[#404040] hover:text-emerald-400 cursor-grab active:cursor-grabbing select-none pr-1 text-[12px] opacity-70 group-hover:opacity-100" title="Drag commute within ${item.fromLoc} and ${item.toLoc} boundaries">⠿</span>
             <span class="w-6 text-right pr-2 text-[#404040] select-none text-[11px]">${lineNum++}</span>
             <span class="flex-1 font-semibold flex items-center space-x-1.5 font-mono">
-              <span>${item.fromLoc} → ${item.toLoc} [${commuteTime}]</span>
+              <span>${item.fromLoc} → ${item.toLoc}${item.uuid ? ` |${item.uuid}|` : ''} [${commuteTime}]</span>
               <!-- Transit Emoji Button Directly After Timing -->
               <button onclick="cycleCommuteMode('${item.id}', event)" title="Click or press 'T' to cycle (${modeInfo.label})" class="bg-[#1c2e27] hover:bg-[#253f34] hover:border-emerald-400 text-xs px-1.5 py-0.5 rounded border border-emerald-500/40 inline-flex items-center cursor-pointer transition select-none hover:scale-110 active:scale-95 shadow-sm">
                 <span>${modeInfo.icon}</span>
@@ -1066,13 +1160,14 @@
         let fileText = '';
         scheduleItems.forEach(item => {
           if (item.type === 'commute') {
-            const commuteTime = getCommuteMinutes(item.fromLoc, item.toLoc, item.mode);
+            const commuteTime = item.duration || getCommuteMinutes(item.fromLoc, item.toLoc, item.mode, item.id);
             const mInfo = transportModes[item.mode] || transportModes.drive;
-            fileText += `${item.fromLoc} → ${item.toLoc} [${commuteTime}] ${mInfo.icon} //{::commute::}\n`;
+            const uuidPart = item.uuid ? ` |${item.uuid}|` : '';
+            fileText += `${item.fromLoc} → ${item.toLoc}${uuidPart} [${commuteTime}] ${mInfo.icon} //{::commute::}\n`;
           } else {
             const t = item.taskRef;
             let line = t.text;
-            if (t.location) line += ` ${t.location}`;
+            if (t.location && !t.text.includes(t.location)) line += ` ${t.location}`;
             fileText += `${line}\n`;
           }
         });

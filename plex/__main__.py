@@ -27,6 +27,7 @@ def main(
     print_json: bool = False,
     autoupdate: bool = False,
     source: str = "file",
+    is_skip_calendar: bool = False,
     authenticate: bool = False,
     setup: bool = False,
     week: bool = False,

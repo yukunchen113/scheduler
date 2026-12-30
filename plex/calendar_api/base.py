@@ -33,7 +33,7 @@ def get_calendar():
             "or use '--is_skip_calendar' for local offline planning."
         )
     return GoogleCalendar(
-        calendar=email, credentials_path=creds_path, token_path=token_path
+        default_calendar=email, credentials_path=creds_path, token_path=token_path
     )
 
 
