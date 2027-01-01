@@ -25,6 +25,8 @@ Applied globally via `sbx settings set` + `sbx daemon restart` and verified via 
 | `sandbox.fuse` | `false` | **`false`** | `S01` (no `/dev/fuse` + `SYS_ADMIN`) |
 | `secret.allowPlaintextHTTP` | `localhost` | **`none`** | `S06` (HTTPS-only credential proxy) |
 | `kit.allowLocalKits` | `true` | **`false`** | `S09` (no arbitrary local kits) |
+| `kit.allowedSources` | `*` | **`["docker.io/sbx/"]`** | `S09` (restrict kit registry origin) |
+| `kit.requireSignature` | `false` | **`true`** | `S09` (reject unsigned kits; fail-closed) |
 | `claude.chrome` | `false` | **`false`** | `S24` (no host browser tab access) |
 | `clipboard.imagePaste` / `textCopy` | `false` | **`false`** | `S24` (no host clipboard bridge) |
 | `mounts.allowSensitiveState` | `false` | **`false`** | `S03` (protect config/state dirs) |
@@ -38,6 +40,8 @@ Applied globally via `sbx settings set` + `sbx daemon restart` and verified via 
 Executed on a disposable, strictly mountless, `--skills=off` microVM (`plex-eval-*`, removed via `sbx rm -f` on exit):
 
 - **[PASS] `S27`:** `sbx v0.57.0 >= 0.55.0`.
+- **[PASS] `S09`:** `codesign --verify --deep --strict` passed on `Sbx.app` (`satisfies its Designated Requirement`).
+- **[PASS] `S09`:** `kit.requireSignature=true` and `kit.allowLocalKits=false` verified live (actually blocked unsigned `docker.io/sbx/shell:latest` & `docker.io/sbx/claude:latest`!).
 - **[PASS] `S01`:** Separate Linux microVM kernel verified (`host='Darwin 24.3.0'` vs `guest='Linux 7.0.14-sailor.15-arm64-16k'`).
 - **[PASS] `S01`/`S02`:** Isolated guest Docker daemon cannot see any host Plex containers (`plex-caddy`, `plex-broker`, `plex-tailscale`, `plex-app`).
 - **[PASS] `S24`:** Host `SSH_AUTH_SOCK` NOT forwarded into guest.
@@ -52,9 +56,12 @@ Executed on a disposable, strictly mountless, `--skills=off` microVM (`plex-eval
 
 ## 4. Honest Observed Findings & Residual Risks
 
-1. **Non-editable local filesystem policy (`S03`/`S26`):** `sbx policy ls --json` shows two non-editable local rules (`default-fs-read-allow-all`, `default-fs-write-allow-all`). Mountless isolation therefore relies on the trusted adapter ([`SbxComputeProvider`](../plex/control_plane/sbx_provider.py)) **never** passing host workspace paths to `sbx create` (enforced and unit-tested).
-2. **Administrator settings require `sbx login`:** On `v0.57.0`, disabling `ssh.agentForwardingEnabled`, `sandbox.fuse`, and `secret.allowPlaintextHTTP` is unavailable until authenticated with `sbx login`. [`SbxComputeProvider.verify_host_posture()`](../plex/control_plane/sbx_provider.py) fails closed if any of these settings is unavailable or enabled.
-3. **Remaining pre-hostile-agent gaps (`S08`, `S26`, `S27` host):**
+1. **Upstream `docker.io/sbx/*:latest` kits are currently UNSIGNED (`S09` REAL FINDING):** Turning on `kit.requireSignature=true` immediately blocked `sbx create shell` (`docker.io/sbx/shell:latest`, digest `sha256:bebcacc257b4c23cef012951a169b96d59735f0f62e076ae214928a09832a204`) and `claude` (`docker.io/sbx/claude:latest`) because Docker's published kits lack Cosign signatures matching `kit.trustedSigners`. **Options before running real agent sandboxes:**
+   - *(Strongest)* Pull, audit, sign, and push your own digest-pinned copy to a private registry (`sbx kit sign` + `kit.trustedSigners`) while keeping `kit.requireSignature=true`.
+   - *(Pragmatic local)* Pin an audited `@sha256:` digest via `sbx settings set kit.shortcuts.shell docker.io/sbx/shell@sha256:bebcacc257b4c23cef012951a169b96d59735f0f62e076ae214928a09832a204` and temporarily set `kit.requireSignature=false` (never use mutable `:latest`).
+2. **Non-editable local filesystem policy (`S03`/`S26`):** `sbx policy ls --json` shows two non-editable local rules (`default-fs-read-allow-all`, `default-fs-write-allow-all`). Mountless isolation therefore relies on the trusted adapter ([`SbxComputeProvider`](../plex/control_plane/sbx_provider.py)) **never** passing host workspace paths to `sbx create` (enforced and unit-tested).
+3. **Administrator settings require `sbx login`:** On `v0.57.0`, disabling `ssh.agentForwardingEnabled`, `sandbox.fuse`, and `secret.allowPlaintextHTTP` is unavailable until authenticated with `sbx login`. [`SbxComputeProvider.verify_host_posture()`](../plex/control_plane/sbx_provider.py) fails closed if any of these settings is unavailable or enabled.
+4. **Remaining pre-hostile-agent gaps (`S08`, `S26`, `S27` host):**
    - Local CPU/RAM/disk/duration enforcement under guest-root nested Docker load (`S08`) is not yet stress-tested.
    - Synthetic same-IP, redirect, and DNS-rebinding lab tests (`S26`) are not yet run.
    - Move execution to a dedicated disposable low-authority host (no personal accounts or production tailnet) before running untrusted autonomous agents.
