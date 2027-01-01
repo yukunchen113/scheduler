@@ -93,6 +93,8 @@ services:
     environment:
       PLATFORM_ADMIN_TOKEN_FILE: "/run/secrets/admin_token"
       PLATFORM_PUBLIC_BASE_URL: "https://${PLATFORM_TAILSCALE_HOST:?Set PLATFORM_TAILSCALE_HOST}"
+      PLATFORM_ADMIN_BASE_URL: "https://${PLATFORM_TAILSCALE_HOST:?Set PLATFORM_TAILSCALE_HOST}:8444"
+      PLATFORM_TRUSTED_EDGE_HOST: "platform-caddy"
       PLATFORM_STATE_FILE: "/var/lib/platform/routes.json"
       PLATFORM_AUDIT_LOG: "/var/log/platform/audit.jsonl"
       PLATFORM_KILL_SWITCH_FILE: "/run/platform-control/KILL_SWITCH"
@@ -106,6 +108,7 @@ services:
     networks:
       - platform_control_net
       - gateway_apps
+      - gateway_admin
 
   platform-egress:
     image: ubuntu/squid@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
@@ -139,9 +142,13 @@ networks:
   platform_control_net:
     driver: bridge
     internal: true
-  # Named shared attachment networks — app stacks attach as `external: true` (both internal: true!)
+  # Named shared attachment networks — app stacks attach as `external: true` (all internal: true!)
   gateway_apps:
     name: gateway_apps
+    driver: bridge
+    internal: true
+  gateway_admin:
+    name: gateway_admin
     driver: bridge
     internal: true
   gateway_egress:
@@ -153,5 +160,6 @@ networks:
 
 volumes:
   platform_tailscale_state:
+    name: "${PLATFORM_TAILSCALE_VOLUME:-plan_and_execute_tailscale_state}"
   platform_state:
   platform_audit:

@@ -62,6 +62,7 @@ class PlatformClient:
         *,
         ttl_seconds: int = 86400,
         is_default: bool = False,
+        realm: str = "app",
     ) -> dict[str, Any]:
         return self._req(
             "POST",
@@ -72,6 +73,7 @@ class PlatformClient:
                 "audience": audience,
                 "ttl_seconds": ttl_seconds,
                 "is_default": is_default,
+                "realm": realm,
             },
         )
 
@@ -102,6 +104,7 @@ def main() -> None:
     reg.add_argument("audience", nargs="+")
     reg.add_argument("--ttl", type=int, default=86400)
     reg.add_argument("--default", action="store_true")
+    reg.add_argument("--realm", choices=["app", "admin"], default="app")
 
     rev = sub.add_parser("revoke")
     rev.add_argument("app_id")
@@ -123,6 +126,7 @@ def main() -> None:
             args.audience,
             ttl_seconds=args.ttl,
             is_default=args.default,
+            realm=args.realm,
         )
     else:
         out = client.revoke_app(args.app_id)

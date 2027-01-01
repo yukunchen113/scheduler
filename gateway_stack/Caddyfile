@@ -1,7 +1,10 @@
 # Standalone Security Platform Edge (Caddy v2) — decoupled from all applications.
 #
+# Supports HTTP Request/Response (arbitrary streaming binary blobs up to 50MB),
+# Server-Sent Events (SSE with flush_interval -1), and WebSockets (101 Upgrade).
+#
 # :8443 (App Origin, via Tailscale Serve :443)  -> platform-control:8090 (Data-Plane Proxy)
-# :8444 (Admin Origin, via Tailscale Serve :8444) -> platform-control:8091 (Control Plane API /v1/*)
+# :8444 (Admin Origin, via Tailscale Serve :8444) -> platform-control:8091 (Control API /v1/* + admin-realm /apps/*)
 
 {
 	admin off
@@ -16,20 +19,25 @@
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
 		Permissions-Policy "geolocation=(), microphone=(), camera=()"
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 		-Server
 	}
 }
 
-# 1. App Data-Plane Origin (:8443)
+# 1. App Data-Plane Origin (:8443) — blobs, SSE, WebSockets
 :8443 {
 	import security_headers_https
 	request_body {
-		max_size 256KB
+		max_size 50MB
 	}
 
 	@bad_host not host {$PLATFORM_TAILSCALE_HOST}
 	handle @bad_host {
+		respond 403
+	}
+
+	@admin_path path /admin /admin/*
+	handle @admin_path {
 		respond 403
 	}
 
@@ -40,6 +48,7 @@
 
 	handle {
 		reverse_proxy platform-control:8090 {
+			flush_interval -1
 			header_up -X-Auth-Request-User
 			header_up -X-Auth-Request-Email
 			header_up -X-Forwarded-User
@@ -53,7 +62,7 @@
 :8444 {
 	import security_headers_https
 	request_body {
-		max_size 64KB
+		max_size 1MB
 	}
 
 	@bad_host not host {$PLATFORM_TAILSCALE_HOST}
@@ -66,9 +75,15 @@
 		respond 401
 	}
 
-	@control_api path /v1/*
-	handle @control_api {
+	@control_or_admin_app path /v1/* /apps/*
+	handle @control_or_admin_app {
 		reverse_proxy platform-control:8091 {
+			flush_interval -1
+			header_up -X-Platform-User
+			header_up -X-Plex-Verified-User
+			header_up -X-Auth-Request-User
+			header_up -X-Auth-Request-Email
+			header_up -X-Forwarded-User
 			header_up X-Platform-Admin {http.request.header.Tailscale-User-Login}
 		}
 	}

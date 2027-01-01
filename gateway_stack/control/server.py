@@ -1,22 +1,23 @@
-"""Standalone Security Platform Container — Simple App Registration API + Data-Plane Proxy.
+"""Standalone Security Platform Container — Simple App Registration API + Streaming Data-Plane Gateway.
 
 Zero third-party dependencies (Python stdlib only) and zero coupling to Plex or any
-specific application. Runs two strictly separated HTTP listeners on distinct ports:
+specific application. Supports arbitrary payloads over:
+  - HTTP Request/Response (streaming arbitrary binary blobs, zero full-body buffering)
+  - Server-Sent Events (SSE, `text/event-stream`, chunk-by-chunk flush + live revocation cutoff)
+  - WebSockets (`101 Switching Protocols`, full-duplex bidirectional stream + live revocation cutoff)
 
+Runs two strictly separated HTTP listeners on distinct internal ports:
 1. Control Plane API (default :8091, exposed ONLY on Admin Origin :8444):
-   Requires `Authorization: Bearer <platform_admin_token>` (+ Tailscale owner identity at edge).
-   - GET    /v1/health          Platform health, active app count, kill-switch state
-   - GET    /v1/apps            List registered apps, leases, generations, and URLs
-   - POST   /v1/apps            Register or update an app route (SSRF-validated, lease-bound)
-   - DELETE /v1/apps/{app_id}   Immediately revoke an app route (fail-closed)
-   - GET    /v1/audit           Read-only authoritative JSONL audit log
+   - GET    /v1/health            Platform health, active apps, kill-switch state
+   - GET    /v1/apps              List registered apps (app & admin realms), leases, generations
+   - POST   /v1/apps              Register/update app route (SSRF-validated, lease-bound, realm=app|admin)
+   - DELETE /v1/apps/{app_id}     Immediately revoke route & cut open SSE/WebSocket streams (I5/S17)
+   - GET    /v1/audit             Authoritative JSONL audit log
+   - /apps/{admin_app_id}/...     Proxies admin-realm routes (e.g. plex-broker /admin/*) on Admin Origin :8444 ONLY
 
-2. Data-Plane Reverse Proxy (default :8090, exposed on App Origin :443 / :8443):
-   Independently enforces operator KILL_SWITCH, active route registration, lease expiry,
-   and explicit per-app audience membership before forwarding over internal `platform_apps` net.
-   Routes:
-   - /apps/{app_id}/...  -> registered app `app_id` (strips `/apps/{app_id}` prefix)
-   - /...                -> default app (if configured via `default_app_id`, e.g. "plex")
+2. Data-Plane Gateway (default :8090, exposed on App Origin :443 / :8443):
+   Independently enforces operator KILL_SWITCH, active registration, lease expiry, and explicit
+   per-app audience membership before forwarding app-realm routes over `gateway_apps` (`internal: true`).
 """
 
 from __future__ import annotations
@@ -27,13 +28,15 @@ import json
 import os
 import re
 import secrets
+import select
+import socket
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 from urllib.parse import urlparse
 
 APP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -72,8 +75,15 @@ STRIP_INCOMING_HEADERS = frozenset(
         "x-forwarded-user",
     }
 )
-MAX_BODY_BYTES = 256 * 1024
+MAX_CONTROL_BODY_BYTES = 256 * 1024
+MAX_PROXY_BODY_BYTES = int(
+    os.environ.get("PLATFORM_MAX_BODY_BYTES", str(50 * 1024 * 1024))
+)
+STREAM_CHUNK_BYTES = 65536
+STREAM_CHECK_INTERVAL_SECONDS = 0.25
 MAX_TTL_SECONDS = 7 * 24 * 3600
+
+Realm = Literal["app", "admin"]
 
 
 def _read_secret_file(file_env: str, fallback_env: str) -> str:
@@ -140,19 +150,27 @@ class RegisteredApp:
     generation: int
     registered_by: str
     is_default: bool = False
+    realm: Realm = "app"
 
-    def to_dict(self, *, base_url: str, now: float) -> dict[str, Any]:
+    def to_dict(
+        self, *, base_url: str, admin_base_url: str, now: float
+    ) -> dict[str, Any]:
+        if self.realm == "admin":
+            url = f"{admin_base_url}/apps/{self.app_id}/"
+        elif self.is_default:
+            url = f"{base_url}/"
+        else:
+            url = f"{base_url}/apps/{self.app_id}/"
         return {
             "app_id": self.app_id,
+            "realm": self.realm,
             "upstream": f"http://{self.upstream_host}:{self.upstream_port}",
             "audience": sorted(self.audience),
             "generation": self.generation,
             "is_default": self.is_default,
             "expires_at": int(self.expires_at),
             "expired": now >= self.expires_at,
-            "url": f"{base_url}/"
-            if self.is_default
-            else f"{base_url}/apps/{self.app_id}/",
+            "url": url,
         }
 
 
@@ -164,27 +182,76 @@ class PlatformState:
         *,
         admin_token: str,
         public_base_url: str = "https://localhost",
+        admin_base_url: Optional[str] = None,
         state_file: Optional[Path] = None,
         audit_file: Optional[Path] = None,
         kill_switch_file: Optional[Path] = None,
+        trusted_edge_host: Optional[str] = None,
+        allow_loopback_edge: bool = True,
         clock: Callable[[], float] = time.time,
     ):
         if len(admin_token) < 16:
             raise ValueError("admin_token must be at least 16 characters.")
         self.admin_token = admin_token
         self.public_base_url = public_base_url.rstrip("/")
+        self.admin_base_url = (admin_base_url or f"{self.public_base_url}:8444").rstrip(
+            "/"
+        )
         self.state_file = state_file
         self.audit_file = audit_file
         self.kill_switch_file = kill_switch_file
+        self.trusted_edge_host = (trusted_edge_host or "").strip() or None
+        self.allow_loopback_edge = allow_loopback_edge
         self.clock = clock
         self._lock = threading.Lock()
         self._apps: dict[str, RegisteredApp] = {}
         self._gen = 0
         self._audit_mem: list[dict[str, Any]] = []
+        self._edge_ips: set[str] = set()
+        self._edge_ips_ts: float = 0.0
         self._load_state()
+
+    def is_trusted_edge(self, peer_ip: str) -> bool:
+        """Enforce that requests arrive ONLY from the trusted ingress edge (e.g. platform-caddy).
+
+        Prevents compromised containers on `gateway_apps` or `gateway_admin` from talking directly
+        to :8090/:8091 and forging X-Platform-User / X-Platform-Admin headers (S02/S05/S14/S29).
+        """
+        if not self.trusted_edge_host:
+            return True
+        if self.allow_loopback_edge and peer_ip in ("127.0.0.1", "::1"):
+            return True
+        now = time.monotonic()
+        with self._lock:
+            if peer_ip in self._edge_ips and (now - self._edge_ips_ts) < 15.0:
+                return True
+        # Refresh DNS resolution of trusted edge (handles container restarts/IP changes)
+        try:
+            _, _, addrs = socket.gethostbyname_ex(self.trusted_edge_host)
+            resolved = set(addrs)
+        except OSError:
+            resolved = set()
+        with self._lock:
+            self._edge_ips = resolved
+            self._edge_ips_ts = now
+        return peer_ip in resolved
 
     def is_killed(self) -> bool:
         return bool(self.kill_switch_file and self.kill_switch_file.exists())
+
+    def is_route_valid(self, app_id: str, generation: int, *, realm: Realm) -> bool:
+        """Live validity check for open SSE & WebSocket streams (I4 / I5 / S17)."""
+        if realm == "app" and self.is_killed():
+            return False
+        now = self.clock()
+        with self._lock:
+            app = self._apps.get(app_id)
+            return (
+                app is not None
+                and app.realm == realm
+                and app.generation == generation
+                and now < app.expires_at
+            )
 
     def audit(
         self,
@@ -242,6 +309,7 @@ class PlatformState:
                         "generation": a.generation,
                         "registered_by": a.registered_by,
                         "is_default": a.is_default,
+                        "realm": a.realm,
                     }
                     for a in self._apps.values()
                 ],
@@ -259,6 +327,7 @@ class PlatformState:
             raw = json.loads(self.state_file.read_text(encoding="utf-8"))
             self._gen = int(raw.get("generation", 0))
             for item in raw.get("apps", []):
+                realm: Realm = "admin" if item.get("realm") == "admin" else "app"
                 app = RegisteredApp(
                     app_id=item["app_id"],
                     upstream_host=item["upstream_host"],
@@ -268,6 +337,7 @@ class PlatformState:
                     generation=int(item["generation"]),
                     registered_by=str(item.get("registered_by", "operator")),
                     is_default=bool(item.get("is_default", False)),
+                    realm=realm,
                 )
                 self._apps[app.app_id] = app
         except Exception:
@@ -282,9 +352,16 @@ class PlatformState:
         ttl_seconds: int,
         is_default: bool,
         registered_by: str,
+        realm: Realm = "app",
     ) -> RegisteredApp:
         if not isinstance(app_id, str) or not APP_ID_RE.match(app_id):
             raise ValueError("Field 'app_id' must match ^[a-z0-9][a-z0-9_-]{0,31}$.")
+        if realm not in ("app", "admin"):
+            raise ValueError("Field 'realm' must be 'app' or 'admin'.")
+        if realm == "admin" and is_default:
+            raise ValueError(
+                "Admin-realm apps cannot be default App Origin routes (S29)."
+            )
         host, port = validate_upstream_url(upstream)
         if (
             not isinstance(audience, list)
@@ -317,6 +394,7 @@ class PlatformState:
                 generation=self._gen,
                 registered_by=registered_by,
                 is_default=bool(is_default),
+                realm=realm,
             )
             self._apps[app_id] = app
             self._persist_state_locked()
@@ -326,7 +404,11 @@ class PlatformState:
         now = self.clock()
         with self._lock:
             return [
-                a.to_dict(base_url=self.public_base_url, now=now)
+                a.to_dict(
+                    base_url=self.public_base_url,
+                    admin_base_url=self.admin_base_url,
+                    now=now,
+                )
                 for a in sorted(self._apps.values(), key=lambda x: x.app_id)
             ]
 
@@ -337,17 +419,22 @@ class PlatformState:
                 self._persist_state_locked()
             return removed
 
-    def resolve_route(self, path: str) -> tuple[Optional[RegisteredApp], str]:
-        """Resolve `/apps/<id>/...` or default app route."""
+    def resolve_route(
+        self, path: str, *, realm: Realm
+    ) -> tuple[Optional[RegisteredApp], str]:
+        """Resolve `/apps/<id>/...` (or default app route for `realm=='app'`)."""
         with self._lock:
             if path.startswith("/apps/"):
                 rest = path[len("/apps/") :]
                 app_id, _, tail = rest.partition("/")
                 app = self._apps.get(app_id)
+                if app is None or app.realm != realm:
+                    return None, path
                 return app, "/" + tail
-            for app in self._apps.values():
-                if app.is_default:
-                    return app, path
+            if realm == "app":
+                for app in self._apps.values():
+                    if app.realm == "app" and app.is_default:
+                        return app, path
             return None, path
 
 
@@ -368,13 +455,298 @@ def _read_json(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
     if cl is None:
         return {}
     length = int(cl)
-    if length < 0 or length > MAX_BODY_BYTES:
-        raise ValueError("Request body exceeds size limit.")
+    if length < 0 or length > MAX_CONTROL_BODY_BYTES:
+        raise ValueError("Request body exceeds control API size limit.")
     data = handler.rfile.read(length) if length else b"{}"
     parsed = json.loads(data.decode("utf-8"))
     if not isinstance(parsed, dict):
         raise ValueError("JSON body must be an object.")
     return parsed
+
+
+def _is_websocket_upgrade(headers: Any) -> bool:
+    upgrade = (headers.get("Upgrade") or "").strip().lower()
+    conn = (headers.get("Connection") or "").lower()
+    return upgrade == "websocket" and "upgrade" in conn
+
+
+def _forward_websocket(
+    handler: BaseHTTPRequestHandler,
+    state: PlatformState,
+    app: RegisteredApp,
+    target_path: str,
+    caller: str,
+    req_id: str,
+    *,
+    realm: Realm,
+) -> None:
+    """Full-duplex WebSocket (101 Switching Protocols) tunnel with active lease/revocation cutoff (I5/S17)."""
+    upstream = socket.create_connection(
+        (app.upstream_host, app.upstream_port), timeout=10
+    )
+    try:
+        # Build raw HTTP/1.1 upgrade request preserving Sec-WebSocket-* headers
+        lines = [f"{handler.command} {target_path} HTTP/1.1"]
+        for k, v in handler.headers.items():
+            kl = k.lower()
+            if kl in STRIP_INCOMING_HEADERS or kl == "host":
+                continue
+            lines.append(f"{k}: {v}")
+        lines.append(f"Host: {app.upstream_host}:{app.upstream_port}")
+        lines.append(f"X-Platform-User: {caller}")
+        lines.append(f"X-Plex-Verified-User: {caller}")
+        lines.append(f"X-Request-Id: {req_id}")
+        raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+        upstream.sendall(raw_req)
+
+        # Read upstream HTTP response headers up to \r\n\r\n
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = upstream.recv(4096)
+            if not chunk:
+                _send_json(
+                    handler,
+                    502,
+                    {
+                        "error": {
+                            "code": "upstream_closed",
+                            "message": "Upstream closed during upgrade.",
+                        }
+                    },
+                )
+                return
+            buf += chunk
+            if len(buf) > 65536:
+                _send_json(
+                    handler,
+                    502,
+                    {
+                        "error": {
+                            "code": "bad_upstream",
+                            "message": "Upstream headers too large.",
+                        }
+                    },
+                )
+                return
+
+        header_bytes, leftover = buf.split(b"\r\n\r\n", 1)
+        client_sock = handler.connection
+        client_sock.sendall(header_bytes + b"\r\n\r\n")
+        if leftover:
+            client_sock.sendall(leftover)
+
+        status_line = header_bytes.split(b"\r\n", 1)[0]
+        if b" 101 " not in status_line:
+            return
+
+        # Bidirectional raw frame pump with bounded <= 0.25s revocation/expiry enforcement (I5/S17)
+        client_sock.setblocking(False)
+        upstream.setblocking(False)
+        sockets = [client_sock, upstream]
+        while state.is_route_valid(app.app_id, app.generation, realm=realm):
+            readable, _, errored = select.select(
+                sockets, [], sockets, STREAM_CHECK_INTERVAL_SECONDS
+            )
+            if errored:
+                break
+            for s in readable:
+                other = upstream if s is client_sock else client_sock
+                try:
+                    data = s.recv(STREAM_CHUNK_BYTES)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    return
+                # Ensure complete send on non-blocking peer
+                view = memoryview(data)
+                while view:
+                    _, writable, _ = select.select(
+                        [], [other], [], STREAM_CHECK_INTERVAL_SECONDS
+                    )
+                    if not state.is_route_valid(
+                        app.app_id, app.generation, realm=realm
+                    ):
+                        return
+                    if not writable:
+                        continue
+                    sent = other.send(view)
+                    if sent <= 0:
+                        return
+                    view = view[sent:]
+    except Exception:
+        pass
+    finally:
+        try:
+            upstream.close()
+        except Exception:
+            pass
+        handler.close_connection = True
+
+
+def _proxy_http_or_stream(
+    handler: BaseHTTPRequestHandler,
+    state: PlatformState,
+    app: RegisteredApp,
+    upstream_path: str,
+    query: str,
+    caller: str,
+    req_id: str,
+    *,
+    realm: Realm,
+) -> None:
+    """Stream arbitrary request/response blobs, SSE, or WebSockets to `app`."""
+    target_path = upstream_path + (f"?{query}" if query else "")
+
+    if _is_websocket_upgrade(handler.headers):
+        _forward_websocket(
+            handler, state, app, target_path, caller, req_id, realm=realm
+        )
+        return
+
+    # Stream request body safely up to MAX_PROXY_BODY_BYTES (supports arbitrary binary blobs)
+    cl_header = handler.headers.get("Content-Length")
+    te_header = (handler.headers.get("Transfer-Encoding") or "").lower()
+    is_chunked_req = cl_header is None and "chunked" in te_header
+    req_len: Optional[int] = None
+    if cl_header is not None:
+        req_len = int(cl_header)
+        if req_len < 0 or req_len > MAX_PROXY_BODY_BYTES:
+            _send_json(
+                handler,
+                413,
+                {
+                    "error": {
+                        "code": "body_too_large",
+                        "message": "Payload exceeds limit.",
+                    }
+                },
+            )
+            return
+
+    conn = http.client.HTTPConnection(app.upstream_host, app.upstream_port, timeout=30)
+    try:
+        conn.putrequest(
+            handler.command, target_path, skip_host=True, skip_accept_encoding=True
+        )
+        for k, v in handler.headers.items():
+            kl = k.lower()
+            if kl in HOP_BY_HOP_HEADERS or kl in STRIP_INCOMING_HEADERS or kl == "host":
+                continue
+            conn.putheader(k, v)
+        if is_chunked_req:
+            conn.putheader("Transfer-Encoding", "chunked")
+        conn.putheader("Host", f"{app.upstream_host}:{app.upstream_port}")
+        conn.putheader("X-Platform-User", caller)
+        conn.putheader("X-Plex-Verified-User", caller)
+        conn.putheader("X-Request-Id", req_id)
+        conn.endheaders()
+
+        # Stream request payload in chunks (zero full-blob buffering in RAM)
+        if req_len is not None and req_len > 0:
+            remaining = req_len
+            while remaining > 0:
+                chunk = handler.rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                conn.send(chunk)
+                remaining -= len(chunk)
+        elif is_chunked_req:
+            total_sent = 0
+            while True:
+                size_line = handler.rfile.readline(64)
+                if not size_line:
+                    break
+                chunk_size = int(size_line.split(b";", 1)[0].strip(), 16)
+                if chunk_size == 0:
+                    handler.rfile.readline(64)
+                    conn.send(b"0\r\n\r\n")
+                    break
+                total_sent += chunk_size
+                if total_sent > MAX_PROXY_BODY_BYTES:
+                    _send_json(
+                        handler,
+                        413,
+                        {
+                            "error": {
+                                "code": "body_too_large",
+                                "message": "Chunked payload exceeds limit.",
+                            }
+                        },
+                    )
+                    return
+                remaining_c = chunk_size
+                conn.send(f"{chunk_size:x}\r\n".encode("ascii"))
+                while remaining_c > 0:
+                    piece = handler.rfile.read(min(STREAM_CHUNK_BYTES, remaining_c))
+                    if not piece:
+                        break
+                    conn.send(piece)
+                    remaining_c -= len(piece)
+                handler.rfile.read(2)  # trailing CRLF
+                conn.send(b"\r\n")
+
+        resp = conn.getresponse()
+        content_type = (resp.getheader("Content-Type") or "").lower()
+        is_sse = "text/event-stream" in content_type
+        resp_cl = resp.getheader("Content-Length")
+
+        handler.send_response(resp.status, resp.reason)
+        for k, v in resp.getheaders():
+            kl = k.lower()
+            if kl in HOP_BY_HOP_HEADERS or kl == "content-length":
+                continue
+            handler.send_header(k, v)
+
+        if resp_cl is not None and not is_sse:
+            handler.send_header("Content-Length", resp_cl)
+        else:
+            # Close-delimited streaming for SSE / unknown-length blobs (clean EOF on revoke)
+            handler.send_header("Connection", "close")
+            handler.close_connection = True
+        handler.end_headers()
+
+        if handler.command == "HEAD":
+            return
+
+        if is_sse and resp.fp is not None:
+            # Non-blocking poll on SSE socket so revocation/expiry cuts stream within <= 0.25s (I5/S17)
+            raw_sock = conn.sock
+            if raw_sock is not None:
+                raw_sock.settimeout(STREAM_CHECK_INTERVAL_SECONDS)
+            while state.is_route_valid(app.app_id, app.generation, realm=realm):
+                try:
+                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+        else:
+            while state.is_route_valid(app.app_id, app.generation, realm=realm):
+                chunk = resp.read(STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+    except BrokenPipeError:
+        handler.close_connection = True
+    except Exception:
+        try:
+            _send_json(
+                handler,
+                502,
+                {
+                    "error": {
+                        "code": "upstream_unavailable",
+                        "message": "App upstream unavailable.",
+                    }
+                },
+            )
+        except Exception:
+            pass
+    finally:
+        conn.close()
 
 
 class ControlPlaneServer(ThreadingHTTPServer):
@@ -388,6 +760,7 @@ class ControlPlaneServer(ThreadingHTTPServer):
 
 class _ControlPlaneHandler(BaseHTTPRequestHandler):
     server: ControlPlaneServer
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -419,10 +792,121 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
             :128
         ]
 
+    def _maybe_proxy_admin_app(self, req_id: str) -> bool:
+        parsed = urlparse(self.path)
+        if not parsed.path.startswith("/apps/"):
+            return False
+        app, upstream_path = self.server.state.resolve_route(parsed.path, realm="admin")
+        if app is None:
+            _send_json(
+                self,
+                404,
+                {"error": {"code": "no_route", "message": "No registered admin app."}},
+            )
+            return True
+        if self.server.state.clock() >= app.expires_at:
+            self.server.state.audit(
+                request_id=req_id,
+                principal=self.headers.get("X-Platform-Admin", "unknown"),
+                action="admin_proxy.forward",
+                resource=f"admin:{app.app_id}",
+                decision="deny",
+                status_code=403,
+                detail="lease_expired",
+            )
+            _send_json(
+                self,
+                403,
+                {
+                    "error": {
+                        "code": "lease_expired",
+                        "message": "Admin route lease expired.",
+                    }
+                },
+            )
+            return True
+        caller = (self.headers.get("X-Platform-Admin") or "").strip().lower()
+        if not caller or caller not in app.audience:
+            self.server.state.audit(
+                request_id=req_id,
+                principal=caller or "unauthenticated",
+                action="admin_proxy.forward",
+                resource=f"admin:{app.app_id}",
+                decision="deny",
+                status_code=403,
+                detail="audience_denied",
+            )
+            _send_json(
+                self,
+                403,
+                {
+                    "error": {
+                        "code": "audience_denied",
+                        "message": "Not in admin audience.",
+                    }
+                },
+            )
+            return True
+        _proxy_http_or_stream(
+            self,
+            self.server.state,
+            app,
+            upstream_path,
+            parsed.query,
+            caller,
+            req_id,
+            realm="admin",
+        )
+        return True
+
+    def _require_trusted_edge(self, req_id: str) -> bool:
+        peer_ip = self.client_address[0]
+        if self.server.state.is_trusted_edge(peer_ip):
+            return True
+        self.server.state.audit(
+            request_id=req_id,
+            principal=f"peer:{peer_ip}",
+            action="control.connect",
+            resource=urlparse(self.path).path,
+            decision="deny",
+            status_code=403,
+            detail="untrusted_edge_peer",
+        )
+        _send_json(
+            self,
+            403,
+            {
+                "error": {
+                    "code": "untrusted_edge",
+                    "message": "Direct access forbidden; use platform ingress.",
+                }
+            },
+        )
+        return False
+
+    def _admin_app_only(self) -> None:
+        req_id = self.headers.get("X-Request-Id") or secrets.token_hex(8)
+        if not self._require_trusted_edge(req_id):
+            return
+        if self._maybe_proxy_admin_app(req_id):
+            return
+        _send_json(
+            self,
+            404,
+            {"error": {"code": "not_found", "message": "Unknown control route."}},
+        )
+
+    do_PUT = _admin_app_only
+    do_PATCH = _admin_app_only
+    do_HEAD = _admin_app_only
+
     def do_GET(self) -> None:
         req_id = self.headers.get("X-Request-Id") or secrets.token_hex(8)
-        parsed = urlparse(self.path)
-        path = parsed.path
+        if not self._require_trusted_edge(req_id):
+            return
+        if self._maybe_proxy_admin_app(req_id):
+            return
+        path = urlparse(self.path).path
 
         if path == "/v1/health":
             _send_json(
@@ -461,6 +945,10 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         req_id = self.headers.get("X-Request-Id") or secrets.token_hex(8)
+        if not self._require_trusted_edge(req_id):
+            return
+        if self._maybe_proxy_admin_app(req_id):
+            return
         path = urlparse(self.path).path
 
         if path != "/v1/apps":
@@ -484,6 +972,7 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
                 ttl_seconds=int(body.get("ttl_seconds", 86400)),
                 is_default=bool(body.get("is_default", False)),
                 registered_by=principal,
+                realm=body.get("realm", "app"),
             )
         except (ValueError, TypeError, json.JSONDecodeError) as err:
             self.server.state.audit(
@@ -504,7 +993,7 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
             request_id=req_id,
             principal=principal,
             action="apps.register",
-            resource=f"app:{app.app_id}",
+            resource=f"{app.realm}:{app.app_id}",
             decision="allow",
             status_code=201,
             detail=f"upstream={app.upstream_host}:{app.upstream_port} gen={app.generation}",
@@ -515,6 +1004,7 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
             {
                 **app.to_dict(
                     base_url=self.server.state.public_base_url,
+                    admin_base_url=self.server.state.admin_base_url,
                     now=self.server.state.clock(),
                 ),
                 "request_id": req_id,
@@ -523,6 +1013,10 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         req_id = self.headers.get("X-Request-Id") or secrets.token_hex(8)
+        if not self._require_trusted_edge(req_id):
+            return
+        if self._maybe_proxy_admin_app(req_id):
+            return
         path = urlparse(self.path).path
 
         if not path.startswith("/v1/apps/"):
@@ -551,7 +1045,7 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
             request_id=req_id,
             principal=principal,
             action="apps.revoke",
-            resource=f"app:{app_id}",
+            resource=f"{removed.realm}:{app_id}",
             decision="allow",
             status_code=200,
             detail=f"revoked gen={removed.generation}",
@@ -572,12 +1066,35 @@ class DataPlaneProxyServer(ThreadingHTTPServer):
 
 class _DataPlaneProxyHandler(BaseHTTPRequestHandler):
     server: DataPlaneProxyServer
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
     def _proxy(self) -> None:
         req_id = self.headers.get("X-Request-Id") or secrets.token_hex(8)
+        peer_ip = self.client_address[0]
+        if not self.server.state.is_trusted_edge(peer_ip):
+            self.server.state.audit(
+                request_id=req_id,
+                principal=f"peer:{peer_ip}",
+                action="proxy.connect",
+                resource=urlparse(self.path).path,
+                decision="deny",
+                status_code=403,
+                detail="untrusted_edge_peer",
+            )
+            _send_json(
+                self,
+                403,
+                {
+                    "error": {
+                        "code": "untrusted_edge",
+                        "message": "Direct access forbidden; use platform ingress.",
+                    }
+                },
+            )
+            return
         if self.server.state.is_killed():
             _send_json(
                 self,
@@ -592,7 +1109,7 @@ class _DataPlaneProxyHandler(BaseHTTPRequestHandler):
             return
 
         parsed = urlparse(self.path)
-        app, upstream_path = self.server.state.resolve_route(parsed.path)
+        app, upstream_path = self.server.state.resolve_route(parsed.path, realm="app")
         if app is None:
             _send_json(
                 self,
@@ -646,67 +1163,16 @@ class _DataPlaneProxyHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # Read request body safely within limit
-        cl = self.headers.get("Content-Length")
-        body = b""
-        if cl is not None:
-            length = int(cl)
-            if length < 0 or length > MAX_BODY_BYTES:
-                _send_json(
-                    self,
-                    413,
-                    {"error": {"code": "body_too_large", "message": "Body too large."}},
-                )
-                return
-            body = self.rfile.read(length) if length else b""
-
-        # Forward cleanly, injecting ONLY trusted identity header
-        fwd_headers: dict[str, str] = {}
-        for k, v in self.headers.items():
-            kl = k.lower()
-            if kl in HOP_BY_HOP_HEADERS or kl in STRIP_INCOMING_HEADERS or kl == "host":
-                continue
-            fwd_headers[k] = v
-        fwd_headers["Host"] = f"{app.upstream_host}:{app.upstream_port}"
-        fwd_headers["X-Platform-User"] = caller
-        fwd_headers["X-Plex-Verified-User"] = caller
-        fwd_headers["X-Request-Id"] = req_id
-
-        target_path = upstream_path + (f"?{parsed.query}" if parsed.query else "")
-        conn = http.client.HTTPConnection(
-            app.upstream_host, app.upstream_port, timeout=15
+        _proxy_http_or_stream(
+            self,
+            self.server.state,
+            app,
+            upstream_path,
+            parsed.query,
+            caller,
+            req_id,
+            realm="app",
         )
-        try:
-            conn.request(
-                self.command,
-                target_path,
-                body=body if body else None,
-                headers=fwd_headers,
-            )
-            resp = conn.getresponse()
-            resp_body = resp.read()
-            self.send_response(resp.status, resp.reason)
-            for k, v in resp.getheaders():
-                if k.lower() in HOP_BY_HOP_HEADERS or k.lower() == "content-length":
-                    continue
-                self.send_header(k, v)
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(resp_body)
-        except Exception:
-            _send_json(
-                self,
-                502,
-                {
-                    "error": {
-                        "code": "upstream_unavailable",
-                        "message": "App upstream unavailable.",
-                    }
-                },
-            )
-        finally:
-            conn.close()
 
     do_GET = _proxy
     do_POST = _proxy
@@ -719,42 +1185,23 @@ class _DataPlaneProxyHandler(BaseHTTPRequestHandler):
 def main() -> None:
     admin_token = _read_secret_file("PLATFORM_ADMIN_TOKEN_FILE", "PLATFORM_ADMIN_TOKEN")
     public_base = os.environ.get("PLATFORM_PUBLIC_BASE_URL", "https://localhost")
+    admin_base = os.environ.get("PLATFORM_ADMIN_BASE_URL")
     state_file_env = os.environ.get("PLATFORM_STATE_FILE")
     audit_file_env = os.environ.get("PLATFORM_AUDIT_LOG")
     ks_env = os.environ.get("PLATFORM_KILL_SWITCH_FILE")
+    trusted_edge = os.environ.get("PLATFORM_TRUSTED_EDGE_HOST")
     control_port = int(os.environ.get("PLATFORM_CONTROL_PORT", "8091"))
     proxy_port = int(os.environ.get("PLATFORM_PROXY_PORT", "8090"))
 
     state = PlatformState(
         admin_token=admin_token,
         public_base_url=public_base,
+        admin_base_url=admin_base,
         state_file=Path(state_file_env) if state_file_env else None,
         audit_file=Path(audit_file_env) if audit_file_env else None,
         kill_switch_file=Path(ks_env) if ks_env else None,
+        trusted_edge_host=trusted_edge,
     )
-
-    # Optional declarative bootstrap of initial default app (e.g. from env config)
-    bootstrap_app = os.environ.get("PLATFORM_BOOTSTRAP_APP_ID", "").strip()
-    bootstrap_upstream = os.environ.get("PLATFORM_BOOTSTRAP_UPSTREAM", "").strip()
-    bootstrap_audience = [
-        u.strip()
-        for u in os.environ.get("PLATFORM_BOOTSTRAP_AUDIENCE", "").split(",")
-        if u.strip()
-    ]
-    if (
-        bootstrap_app
-        and bootstrap_upstream
-        and bootstrap_audience
-        and not state.list_apps()
-    ):
-        state.register_app(
-            app_id=bootstrap_app,
-            upstream=bootstrap_upstream,
-            audience=bootstrap_audience,
-            ttl_seconds=MAX_TTL_SECONDS,
-            is_default=True,
-            registered_by="bootstrap",
-        )
 
     control_srv = ControlPlaneServer(("0.0.0.0", control_port), state)
     proxy_srv = DataPlaneProxyServer(("0.0.0.0", proxy_port), state)
@@ -762,7 +1209,10 @@ def main() -> None:
     t_ctrl = threading.Thread(target=control_srv.serve_forever, daemon=True)
     t_ctrl.start()
     print(f"platform-control API listening on 0.0.0.0:{control_port}", flush=True)
-    print(f"platform-proxy data plane listening on 0.0.0.0:{proxy_port}", flush=True)
+    print(
+        f"platform-proxy streaming data plane listening on 0.0.0.0:{proxy_port}",
+        flush=True,
+    )
     proxy_srv.serve_forever()
 
 

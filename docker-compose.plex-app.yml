@@ -105,10 +105,13 @@ services:
       - broker_cache:/app/cache_files/calendar:rw
     networks:
       - plex_broker_net
+      - gateway_admin
       - gateway_egress
 
 networks:
   gateway_apps:
+    external: true
+  gateway_admin:
     external: true
   gateway_egress:
     external: true
