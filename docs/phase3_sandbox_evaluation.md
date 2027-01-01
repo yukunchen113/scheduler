@@ -80,18 +80,13 @@ Executed on a disposable, strictly mountless, `--skills=off` microVM (`plex-eval
 
 ## 6. One-Step Hardened Agent Sandbox CLI (`plex-sandbox`)
 
-[`scripts/agent_sandbox.sh`](../scripts/agent_sandbox.sh) (symlinked at `~/.local/bin/plex-sandbox`) wraps every security check, creation, attach, and wipe step into one command:
+[`scripts/agent_sandbox.sh`](../scripts/agent_sandbox.sh) (symlinked at `~/.local/bin/plex-sandbox`) pins audited `@sha256:` kit digests, verifies all `S09/S24/S26/S27` gates, scopes egress to the agent's API host, and auto-wipes on exit:
 
 ```bash
-# Mountless shell sandbox pinned to audited @sha256 digest, auto-wiped on exit:
-plex-sandbox --agent shell \
-  --kit-digest docker.io/sbx/shell@sha256:bebcacc257b4c23cef012951a169b96d59735f0f62e076ae214928a09832a204 \
-  --allow-unsigned-pinned-digest --ephemeral
-
-# Disposable shallow repo clone (hooks stripped) + explicit single-host API allowlist:
-plex-sandbox --agent claude --clone /path/to/repo --allow api.anthropic.com --ephemeral
-
-# List / wipe:
-plex-sandbox --list
-plex-sandbox --wipe <sandbox-name>
+plex-sandbox claude              # Mountless Claude (api.anthropic.com only), auto-wiped on exit
+plex-sandbox claude .            # Same, on a clean disposable clone of current repo (hooks stripped)
+plex-sandbox codex               # Mountless Codex (api.openai.com only), auto-wiped on exit
+plex-sandbox shell               # Mountless offline shell microVM, auto-wiped on exit
+plex-sandbox ls                  # List active sandboxes & policy
+plex-sandbox wipe <name>         # Wipe a sandbox created with --keep
 ```
