@@ -147,11 +147,16 @@ python3 -m plex.server.grpc_client --target "${PLEX_TAILSCALE_HOST}:443" get-day
 python3 -m plex.server.grpc_client --target "${PLEX_TAILSCALE_HOST}:443" watch-day 2026-12-30
 ```
 
-### Run the Expo React Native Frontend
+### Run & Verify the Expo React Native Frontend
 ```bash
 cd frontend
 PATH="/opt/homebrew/bin:$PATH" npx expo start
 # Press 'w' for Web/Desktop, or scan the QR code in Expo Go on your iPhone (with Tailscale on).
+
+# Built-in Expo agentic verification (boots worktree-bound iOS simulator, checks errors, saves screenshot):
+PATH="/opt/homebrew/bin:$PATH" npx @expo/agent-cli status
+PATH="/opt/homebrew/bin:$PATH" npx @expo/agent-cli typecheck
+PATH="/opt/homebrew/bin:$PATH" npx @expo/agent-cli smoke --ios
 ```
 
 ### Emergency Kill Switch

@@ -126,9 +126,18 @@ export default function App() {
         const list = await client.listDays();
         const available = list.days || [];
         setDays(available);
+        const today = todayStr();
+        const closestDay = (() => {
+          if (available.includes(today)) return today;
+          if (available.length === 0) return today;
+          const todayMs = Date.parse(today);
+          return [...available].sort(
+            (a, b) => Math.abs(Date.parse(a) - todayMs) - Math.abs(Date.parse(b) - todayMs)
+          )[0];
+        })();
         const target =
           preferredDay ||
-          (available.includes(selectedDay) ? selectedDay : available[0] || todayStr());
+          (available.includes(selectedDay) ? selectedDay : closestDay);
         setSelectedDay(target);
         const res = await client.getDay(target);
         setDayData(res);
@@ -335,10 +344,13 @@ export default function App() {
           </View>
         )}
 
-        {task.subtaskgroups &&
-          task.subtaskgroups.map((sg, sgi) =>
-            sg.tasks.map((st, sti) => renderTask(st, depth + 1, sgi * 100 + sti))
-          )}
+        {task.subtaskgroups && task.subtaskgroups.length > 0 && (
+          <View style={styles.subtaskContainer}>
+            {task.subtaskgroups.map((sg, sgi) =>
+              sg.tasks.map((st, sti) => renderTask(st, depth + 1, sgi * 100 + sti))
+            )}
+          </View>
+        )}
       </View>
     );
   };
@@ -738,6 +750,9 @@ const styles = StyleSheet.create({
     color: "#A5B4FC",
     fontSize: 12,
     fontWeight: "600",
+  },
+  subtaskContainer: {
+    marginTop: 10,
   },
   emptyCard: {
     backgroundColor: "#0F172A",
