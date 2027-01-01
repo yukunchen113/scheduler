@@ -1,0 +1,90 @@
+# Upstream Caddy v2 configuration for Phase 2 — Private Tailscale Serve Ingress (S14/S15/S16/S29)
+#
+# In Phase 2 (`docker-compose.tailscale.yml`):
+# - plex-caddy publishes ZERO host ports and sits on an `internal: true` network reachable ONLY by plex-tailscale.
+# - Tailscale Serve terminates TLS on :443 (App Origin) and :8444 (Admin Origin), strips client-spoofed
+#   Tailscale-* headers, and injects authentic Tailscale-User-Login for non-tagged tailnet users.
+# - Caddy enforces Host allowlist, explicit owner email match (defeating tagged devices & external device shares),
+#   HSTS, CSP, and separate App vs Admin origins.
+
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+(security_headers_https) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		-Server
+	}
+}
+
+# 1. App Origin — Tailscale Serve HTTPS :443 -> plex-caddy:8443 -> plex-app:8081
+:8443 {
+	import security_headers_https
+	request_body {
+		max_size 256KB
+	}
+
+	@bad_host not host {$PLEX_TAILSCALE_HOST}
+	handle @bad_host {
+		respond 403
+	}
+
+	@admin_path path /admin /admin/*
+	handle @admin_path {
+		respond 403
+	}
+
+	# Deny missing header (tagged devices) or any user outside explicit owner audience (S15)
+	@unauthorized_user not header Tailscale-User-Login {$PLEX_OWNER_EMAIL}
+	handle @unauthorized_user {
+		respond 401
+	}
+
+	handle {
+		reverse_proxy plex-app:8081 {
+			header_up -X-Plex-Verified-User
+			header_up -X-Auth-Request-User
+			header_up -X-Auth-Request-Email
+			header_up -X-Forwarded-User
+			header_up X-Plex-Verified-User {http.request.header.Tailscale-User-Login}
+		}
+	}
+}
+
+# 2. Separate Admin / Audit Origin — Tailscale Serve HTTPS :8444 -> plex-caddy:8444 -> plex-broker:8082
+# Distinct browser origin (scheme + host + port) + requires BOTH Tailscale owner identity AND admin_token.
+:8444 {
+	import security_headers_https
+	request_body {
+		max_size 64KB
+	}
+
+	@bad_host not host {$PLEX_TAILSCALE_HOST}
+	handle @bad_host {
+		respond 403
+	}
+
+	@unauthorized_user not header Tailscale-User-Login {$PLEX_OWNER_EMAIL}
+	handle @unauthorized_user {
+		respond 401
+	}
+
+	@only_admin path /admin/*
+	handle @only_admin {
+		reverse_proxy plex-broker:8082 {
+			header_up -X-Plex-Verified-User
+			header_up -X-Auth-Request-User
+			header_up -X-Auth-Request-Email
+			header_up -X-Forwarded-User
+		}
+	}
+	respond 404
+}

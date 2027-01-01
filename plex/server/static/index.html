@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d1117" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Plex</title>
+  <link rel="manifest" href="/static/manifest.webmanifest" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="login-view" class="panel centered hidden">
+    <h1>Plex</h1>
+    <p class="muted">Self-hosted time-blocking scheduler.</p>
+    <form id="login-form">
+      <label for="token-input">Access Token</label>
+      <input id="token-input" type="password" autocomplete="current-password" placeholder="Paste auth_token" required />
+      <button type="submit" class="btn primary">Sign In</button>
+    </form>
+    <p id="login-error" class="error hidden"></p>
+  </div>
+
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="date-nav">
+        <button id="prev-day" class="btn icon" title="Previous day">&larr;</button>
+        <input id="date-picker" type="date" />
+        <button id="next-day" class="btn icon" title="Next day">&rarr;</button>
+        <button id="today-btn" class="btn small">Today</button>
+      </div>
+      <div class="actions">
+        <button id="pull-tasks-btn" class="btn small">Google Tasks</button>
+        <button id="push-cal-btn" class="btn small primary">Push GCal</button>
+        <button id="logout-btn" class="btn small danger">Lock</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="banner hidden"></div>
+
+    <section id="approval-panel" class="panel hidden">
+      <div class="row-between">
+        <strong>Approve Google Calendar Sync (S32)</strong>
+        <button id="cancel-approval-btn" class="btn small">Cancel</button>
+      </div>
+      <p id="approval-summary" class="small muted"></p>
+      <p id="approval-digest" class="small"></p>
+      <ul id="approval-preview" class="gtasks-list"></ul>
+      <div class="editor-actions">
+        <button id="confirm-approval-btn" class="btn primary">Approve &amp; Commit</button>
+      </div>
+    </section>
+
+    <section id="now-card" class="now-card hidden">
+      <div class="now-label">NOW</div>
+      <div class="now-main">
+        <div id="now-title" class="now-title"></div>
+        <div id="now-countdown" class="now-countdown"></div>
+      </div>
+      <div id="now-range" class="muted small"></div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="timeline">Timeline</button>
+      <button class="tab" data-tab="editor">Raw .ans</button>
+    </nav>
+
+    <main>
+      <section id="tab-timeline" class="tab-panel">
+        <div id="google-tasks-panel" class="panel hidden">
+          <div class="row-between">
+            <strong>Google Tasks (plex)</strong>
+            <button id="close-gtasks" class="btn small">Close</button>
+          </div>
+          <ul id="google-tasks-list" class="gtasks-list"></ul>
+        </div>
+        <div id="timeline-container"></div>
+      </section>
+
+      <section id="tab-editor" class="tab-panel hidden">
+        <textarea id="raw-editor" spellcheck="false" placeholder="wake up [20] (6:45am)&#10;get ready [15]"></textarea>
+        <div class="editor-actions">
+          <button id="save-raw-btn" class="btn primary">Save &amp; Recalculate</button>
+          <button id="reload-day-btn" class="btn">Reload</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

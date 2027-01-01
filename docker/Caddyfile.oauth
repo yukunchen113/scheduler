@@ -1,0 +1,70 @@
+# Upstream Caddy + OAuth2 Proxy config (used with: docker compose --profile oauth ...)
+# OAuth2 Proxy owns full Google OIDC discovery, JWKS signature verification, PKCE, and encrypted cookies.
+{
+	admin off
+	auto_https off
+}
+
+(security_headers) {
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Cache-Control "no-store"
+		-Server
+	}
+}
+
+http://127.0.0.1:8443, http://localhost:8443 {
+	import security_headers
+	request_body {
+		max_size 256KB
+	}
+
+	@blocked_admin path /admin*
+	respond @blocked_admin 403
+
+	handle /oauth2/* {
+		reverse_proxy plex-oauth2-proxy:4180 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Uri {uri}
+		}
+	}
+
+	handle {
+		forward_auth plex-oauth2-proxy:4180 {
+			uri /oauth2/auth
+			copy_headers X-Auth-Request-Email>X-Plex-Verified-User
+			@error status 401
+			handle_response @error {
+				redir * /oauth2/start?rd={uri} 302
+			}
+		}
+		reverse_proxy plex-app:8081 {
+			header_up -X-Auth-Request-Email
+			header_up -X-Auth-Request-User
+			header_up -Tailscale-User-Login
+		}
+	}
+}
+
+http://127.0.0.1:8444, http://localhost:8444 {
+	import security_headers
+	request_body {
+		max_size 64KB
+	}
+	@only_admin path /admin/*
+	handle @only_admin {
+		reverse_proxy plex-broker:8082 {
+			header_up -X-Plex-Verified-User
+			header_up -Tailscale-User-Login
+		}
+	}
+	respond 404
+}
+
+:8443, :8444 {
+	import security_headers
+	respond 403
+}

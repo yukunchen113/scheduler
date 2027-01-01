@@ -1,0 +1,66 @@
+# Upstream Caddy ingress gateway (Phase 1 — Local Loopback, Separate App & Admin Origins)
+# Admin API is disabled (`admin off`) so no workload or local caller can mutate routes (S02).
+{
+	admin off
+	auto_https off
+}
+
+# Reusable strict security headers (S16 / S29)
+(security_headers) {
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Cache-Control "no-store"
+		-Server
+	}
+}
+
+# Strip all client-spoofable identity/proxy headers before forwarding (S15 / S29)
+(strip_spoofed_headers) {
+	header_up -X-Plex-Verified-User
+	header_up -X-Auth-Request-Email
+	header_up -X-Auth-Request-User
+	header_up -X-Forwarded-Email
+	header_up -X-Forwarded-User
+	header_up -Tailscale-User-Login
+	header_up -Tailscale-User-Name
+}
+
+# 1. Application Origin (127.0.0.1:8443 / localhost:8443) — NO admin endpoints exposed here
+http://127.0.0.1:8443, http://localhost:8443 {
+	import security_headers
+	request_body {
+		max_size 256KB
+	}
+
+	@blocked_admin path /admin*
+	respond @blocked_admin 403
+
+	reverse_proxy plex-app:8081 {
+		import strip_spoofed_headers
+	}
+}
+
+# 2. Separate Admin / Audit Origin (127.0.0.1:8444 / localhost:8444) — distinct origin & cookie boundary (S29)
+http://127.0.0.1:8444, http://localhost:8444 {
+	import security_headers
+	request_body {
+		max_size 64KB
+	}
+
+	@only_admin path /admin/*
+	handle @only_admin {
+		reverse_proxy plex-broker:8082 {
+			import strip_spoofed_headers
+		}
+	}
+	respond 404
+}
+
+# Reject any disallowed Host header (anti-DNS-rebinding, S16)
+:8443, :8444 {
+	import security_headers
+	respond 403
+}

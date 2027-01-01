@@ -1,0 +1,47 @@
+name: Tailscale Policy GitOps
+
+# Validates and applies tailscale/policy.hujson using the official tailscale/gitops-acl-action (S12).
+# Requires GitHub repository secrets:
+#   - TS_OAUTH_CLIENT_ID     (scoped ONLY to policy_file:write, separate from node auth keys, S13)
+#   - TS_OAUTH_CLIENT_SECRET
+#   - TS_TAILNET             (your tailnet organization / domain name)
+
+on:
+  pull_request:
+    paths:
+      - "tailscale/policy.hujson"
+  push:
+    branches:
+      - main
+    paths:
+      - "tailscale/policy.hujson"
+
+permissions:
+  contents: read
+
+jobs:
+  tailscale-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Test Tailscale policy (PR)
+        if: github.event_name == 'pull_request'
+        uses: tailscale/gitops-acl-action@v1
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-client-secret: ${{ secrets.TS_OAUTH_CLIENT_SECRET }}
+          tailnet: ${{ secrets.TS_TAILNET }}
+          policy-file: tailscale/policy.hujson
+          action: test
+
+      - name: Apply Tailscale policy (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: tailscale/gitops-acl-action@v1
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-client-secret: ${{ secrets.TS_OAUTH_CLIENT_SECRET }}
+          tailnet: ${{ secrets.TS_TAILNET }}
+          policy-file: tailscale/policy.hujson
+          action: apply

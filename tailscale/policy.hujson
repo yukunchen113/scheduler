@@ -1,0 +1,58 @@
+// Least-privilege Tailscale Tailnet Policy for Plex Phase 2 (S12 / S13 / S30)
+//
+// Rules enforced:
+// - NO default allow-all rule (`src: ["*"] -> dst: ["*"]` removed)
+// - Uses modern `grants` (not legacy `acls`)
+// - NO Funnel `nodeAttrs` (public exposure strictly disabled in Phase 2)
+// - NO Tailscale SSH, NO subnet routes, NO exit nodes, NO autoApprovers
+// - `tag:plex-ingress` cannot initiate lateral connections to any user device
+
+{
+  "tagOwners": {
+    "tag:plex-ingress": ["autogroup:admin"]
+  },
+
+  "grants": [
+    {
+      // Owner's personal devices may reach ONLY HTTPS :443 (App) and :8444 (Admin) on tag:plex-ingress
+      "src": ["yukunchen113@gmail.com"],
+      "dst": ["tag:plex-ingress"],
+      "ip": ["tcp:443", "tcp:8444"]
+    }
+  ],
+
+  // Positive and negative policy tests verified by Tailscale GitOps CI before apply (S12)
+  "tests": [
+    {
+      "src": "yukunchen113@gmail.com",
+      "accept": [
+        "tag:plex-ingress:443",
+        "tag:plex-ingress:8444"
+      ],
+      "deny": [
+        "tag:plex-ingress:22",
+        "tag:plex-ingress:80",
+        "tag:plex-ingress:8081",
+        "tag:plex-ingress:8082"
+      ]
+    },
+    {
+      // Tagged ingress node must NEVER initiate lateral connections back to owner devices (S05/S12)
+      "src": "tag:plex-ingress",
+      "deny": [
+        "yukunchen113@gmail.com:22",
+        "yukunchen113@gmail.com:80",
+        "yukunchen113@gmail.com:443",
+        "yukunchen113@gmail.com:8443"
+      ]
+    },
+    {
+      // Any other tailnet user or shared user is denied by default (S12/S15)
+      "src": "unauthorized@example.com",
+      "deny": [
+        "tag:plex-ingress:443",
+        "tag:plex-ingress:8444"
+      ]
+    }
+  ]
+}

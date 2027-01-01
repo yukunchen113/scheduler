@@ -1,0 +1,16 @@
+.git
+.gitignore
+.pytest_cache
+__pycache__
+*.pyc
+daily/
+weekly/
+cache_files/
+*.vsix
+plex-vscode/
+tests/
+docs/
+.env
+*.env
+*.pickle
+*.json

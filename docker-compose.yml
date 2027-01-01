@@ -1,0 +1,232 @@
+# Phase 1: Hardened Local MacBook Stack using Digest-Pinned Upstream OSS Components
+#
+# Upstream building blocks (adopted via supported interfaces, digest-pinned per S09):
+#   - Caddy (caddy:2-alpine@sha256:...)            : Trusted ingress, Host allowlist, CSP, separate App (:8443) & Admin (:8444) origins
+#   - OAuth2 Proxy (oauth2-proxy:v7.12.0@sha256:...) : Optional (--profile oauth) full Google OIDC + JWKS + PKCE
+#   - Squid (ubuntu/squid@sha256:...)              : Deny-by-default HTTPS allowlist + private/metadata IP denial for plex-broker
+#
+# Usage:
+#   1. python3 scripts/init_server_secrets.py
+#   2. docker compose up -d --build
+#   3. ./scripts/verify_phase1_containers.sh
+#
+# Optional Google OIDC via upstream oauth2-proxy:
+#   PLEX_CADDYFILE=./docker/Caddyfile.oauth PLEX_TRUST_PROXY_USER=1 \
+#   docker compose --profile oauth --env-file ~/.config/plex/oauth.env up -d --build
+
+services:
+  plex-caddy:
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,uid=10001,gid=10001,size=16m
+      - /config:noexec,nosuid,uid=10001,gid=10001,size=16m
+      - /data:noexec,nosuid,uid=10001,gid=10001,size=16m
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 64
+    ports:
+      # Strictly loopback only. Separate App (:8443) and Admin (:8444) browser origins (S29).
+      - "127.0.0.1:8443:8443"
+      - "127.0.0.1:8444:8444"
+    volumes:
+      - "${PLEX_CADDYFILE:-./docker/Caddyfile}:/etc/caddy/Caddyfile:ro"
+    networks:
+      - caddy_ingress
+      - app_net
+      - admin_net
+    depends_on:
+      - plex-app
+      - plex-broker
+
+  plex-oauth2-proxy:
+    profiles: ["oauth"]
+    image: quay.io/oauth2-proxy/oauth2-proxy@sha256:786bed0f000c0f8a7b31619244ebab02406a8856a4faf3f5fb1df61fbd6c30ed
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 64
+    command:
+      - --provider=google
+      - --http-address=0.0.0.0:4180
+      - --upstream=static://202
+      - --redirect-url=${PLEX_OIDC_REDIRECT_URI:-http://127.0.0.1:8443/oauth2/callback}
+      - --authenticated-emails-file=/run/secrets/oidc_allowed_emails
+      - --cookie-httponly=true
+      - --cookie-samesite=lax
+      - --cookie-secure=${PLEX_REQUIRE_HTTPS:-false}
+      - --set-xauthrequest=true
+      - --pass-access-token=false
+      - --pass-authorization-header=false
+      - --code-challenge-method=S256
+    environment:
+      OAUTH2_PROXY_CLIENT_ID: "${PLEX_OIDC_CLIENT_ID:-}"
+      OAUTH2_PROXY_CLIENT_SECRET_FILE: "/run/secrets/oidc_client_secret"
+      OAUTH2_PROXY_COOKIE_SECRET_FILE: "/run/secrets/oauth2_cookie_secret"
+    volumes:
+      - "${HOME}/.config/plex/server-secrets/oidc_client_secret:/run/secrets/oidc_client_secret:ro"
+      - "${HOME}/.config/plex/server-secrets/oauth2_cookie_secret:/run/secrets/oauth2_cookie_secret:ro"
+      - "${HOME}/.config/plex/server-secrets/oidc_allowed_emails:/run/secrets/oidc_allowed_emails:ro"
+    networks:
+      - app_net
+      - egress_net
+
+  plex-app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    command: ["python", "-m", "plex.server.app"]
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    cpus: 1.0
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      # ZERO secret values in env vars — read from mounted secret files (S06)
+      TZ: "${TZ:-America/New_York}"
+      PLEX_APP_HOST: "0.0.0.0"
+      PLEX_APP_PORT: "8081"
+      PLEX_DAILY_DIR: "/data/daily"
+      PLEX_ROUTINES_DIR: "/data/routines"
+      PLEX_DISABLE_PY_ROUTINES: "1"
+      PLEX_AUTH_TOKEN_FILE: "/run/secrets/auth_token"
+      PLEX_SESSION_SECRET_FILE: "/run/secrets/session_secret"
+      PLEX_BROKER_TOKEN_FILE: "/run/secrets/broker_token"
+      PLEX_BROKER_URL: "http://plex-broker:8082"
+      PLEX_ALLOWED_ORIGINS: "${PLEX_ALLOWED_ORIGINS:-http://127.0.0.1:8443,http://localhost:8443}"
+      PLEX_TRUST_PROXY_USER: "${PLEX_TRUST_PROXY_USER:-0}"
+      PLEX_ALLOWED_USERS_FILE: "/run/secrets/allowed_users"
+      PLEX_REQUIRE_HTTPS: "${PLEX_REQUIRE_HTTPS:-0}"
+      PLEX_KILL_SWITCH_FILE: "/run/plex-control/KILL_SWITCH"
+    volumes:
+      - ./daily:/data/daily:rw
+      - ./routines:/data/routines:ro
+      - "${HOME}/.config/plex/server-secrets/auth_token:/run/secrets/auth_token:ro"
+      - "${HOME}/.config/plex/server-secrets/session_secret:/run/secrets/session_secret:ro"
+      - "${HOME}/.config/plex/server-secrets/broker_token:/run/secrets/broker_token:ro"
+      - "${HOME}/.config/plex/server-secrets/oidc_allowed_emails:/run/secrets/allowed_users:ro"
+      - "${HOME}/.config/plex/control:/run/plex-control:ro"
+    networks:
+      - app_net
+      - broker_net
+    depends_on:
+      - plex-broker
+
+  plex-broker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    command: ["python", "-m", "plex.server.broker"]
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=32m
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      # ZERO direct internet route — ALL outbound traffic must pass through Squid allowlist proxy (S04/S05/S26)
+      TZ: "${TZ:-America/New_York}"
+      HOME: "/home/plex"
+      PLEX_CONFIG_DIR: "/home/plex/.config/plex"
+      PLEX_TOKEN_DIR: "/var/lib/plex-tokens"
+      PLEX_NON_INTERACTIVE: "1"
+      PLEX_BROKER_HOST: "0.0.0.0"
+      PLEX_BROKER_PORT: "8082"
+      PLEX_BROKER_TOKEN_FILE: "/run/secrets/broker_token"
+      PLEX_ADMIN_TOKEN_FILE: "/run/secrets/admin_token"
+      PLEX_BROKER_AUDIT_LOG: "/var/log/plex-audit/broker.jsonl"
+      PLEX_KILL_SWITCH_FILE: "/run/plex-control/KILL_SWITCH"
+      HTTPS_PROXY: "http://plex-egress-proxy:3128"
+      HTTP_PROXY: "http://plex-egress-proxy:3128"
+      NO_PROXY: "localhost,127.0.0.1,plex-broker,plex-app"
+    volumes:
+      # Mount ONLY exact required files (never whole ~/.credentials dir, no .bak or notion keys, S06)
+      - "${HOME}/.config/plex/config.json:/home/plex/.config/plex/config.json:ro"
+      - "${HOME}/.credentials/token.json:/home/plex/.credentials/token.json:ro"
+      - "${HOME}/.credentials/token.pickle:/home/plex/.credentials/token.pickle:ro"
+      - "${HOME}/.config/plex/server-secrets/broker_token:/run/secrets/broker_token:ro"
+      - "${HOME}/.config/plex/server-secrets/admin_token:/run/secrets/admin_token:ro"
+      - "${HOME}/.config/plex/control:/run/plex-control:ro"
+      - broker_tokens:/var/lib/plex-tokens:rw
+      - broker_audit:/var/log/plex-audit:rw
+      - broker_cache:/app/cache_files/calendar:rw
+    networks:
+      - broker_net
+      - admin_net
+      - broker_egress_net
+    depends_on:
+      - plex-egress-proxy
+
+  plex-egress-proxy:
+    image: ubuntu/squid@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
+    restart: unless-stopped
+    read_only: true
+    user: "13:13"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,uid=13,gid=13,size=16m
+      - /run/squid:noexec,nosuid,uid=13,gid=13,size=8m
+      - /var/spool/squid:noexec,nosuid,uid=13,gid=13,size=16m
+      - /var/log/squid:noexec,nosuid,uid=13,gid=13,size=16m
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 64
+    entrypoint: ["/usr/sbin/squid"]
+    command: ["-N", "-f", "/etc/squid/squid.conf"]
+    volumes:
+      - ./docker/squid.conf:/etc/squid/squid.conf:ro
+    networks:
+      - broker_egress_net
+      - egress_net
+
+networks:
+  caddy_ingress:
+    driver: bridge
+  app_net:
+    driver: bridge
+    internal: true
+  admin_net:
+    driver: bridge
+    internal: true
+  broker_net:
+    driver: bridge
+    internal: true
+  broker_egress_net:
+    driver: bridge
+    internal: true
+  egress_net:
+    driver: bridge
+
+volumes:
+  broker_audit:
+  broker_cache:
+  broker_tokens:
