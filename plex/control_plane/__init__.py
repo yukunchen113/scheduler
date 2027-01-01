@@ -33,6 +33,7 @@ from plex.control_plane.providers import (
     InMemoryComputeProvider,
     InMemoryIngressGateway,
 )
+from plex.control_plane.sbx_provider import SbxComputeProvider
 
 __all__ = [
     "Artifact",
@@ -54,6 +55,7 @@ __all__ = [
     "ResolvedService",
     "ResourceBudget",
     "RuntimeBinding",
+    "SbxComputeProvider",
     "SecurityControlPlane",
     "Service",
     "Transfer",

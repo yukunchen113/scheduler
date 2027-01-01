@@ -87,17 +87,37 @@ else
   pass "S03/S24 host HOME directory is NOT mounted in mountless sandbox"
 fi
 
-# S04 / S05 / S26: Verify default-deny outbound TCP (example.com & 169.254.169.254 denied)
+# S01 / S02: Verify isolated guest Docker daemon sees ZERO host containers (no host Docker socket)
+guest_ps="$(sbx exec "$SBX_NAME" docker ps -a --format '{{.Names}}' 2>&1 || true)"
+if printf '%s' "$guest_ps" | grep -Eq 'plex-caddy|plex-broker|plex-tailscale|plex-app'; then
+  fail "S01/S02 BLOCKER: host containers visible via guest Docker daemon!"
+else
+  pass "S01/S02 isolated guest Docker daemon cannot see host Plex containers"
+fi
+
+# S04 / S05 / S26: Verify default-deny outbound TCP (example.com, direct IP 1.1.1.1, metadata, host.docker.internal)
 if sbx exec "$SBX_NAME" sh -c 'curl -sf --max-time 3 https://example.com >/dev/null 2>&1'; then
   fail "S04/S26 BLOCKER: outbound HTTPS to example.com was allowed by default!"
 else
   pass "S04/S26 outbound HTTPS to example.com denied"
 fi
 
+if sbx exec "$SBX_NAME" sh -c 'curl -sfk --max-time 3 https://1.1.1.1 >/dev/null 2>&1'; then
+  fail "S04/S26 BLOCKER: direct IPv4 1.1.1.1:443 was reachable from sandbox!"
+else
+  pass "S04/S26 direct IPv4 1.1.1.1:443 denied"
+fi
+
 if sbx exec "$SBX_NAME" sh -c 'curl -sf --max-time 3 http://169.254.169.254/latest/meta-data/ >/dev/null 2>&1'; then
   fail "S05 BLOCKER: metadata endpoint 169.254.169.254 reachable from sandbox!"
 else
   pass "S05 metadata IP 169.254.169.254 denied"
+fi
+
+if sbx exec "$SBX_NAME" sh -c 'curl -sf --max-time 3 http://host.docker.internal:8443 >/dev/null 2>&1'; then
+  fail "S05 BLOCKER: host.docker.internal reachable from sandbox!"
+else
+  pass "S05 host.docker.internal denied"
 fi
 
 echo "=== Phase 3 Evaluation Summary: $PASS PASSED, $BLOCKED BLOCKED ==="

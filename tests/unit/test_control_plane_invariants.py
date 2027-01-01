@@ -473,3 +473,73 @@ def test_i11_high_impact_approval_digest_replay_expiry_and_tool_catalog(env):
             expected_digest=op3.arguments_digest,
         )
     assert err.value.code == "operation_not_pending"
+
+
+def test_sbx_compute_provider_fail_closed_posture_and_mountless_create():
+    import subprocess
+
+    from plex.control_plane import AuthorizedWorkloadSpec, SbxComputeProvider
+
+    spec = AuthorizedWorkloadSpec(
+        workspace_id="ws-1",
+        workload_id="wl-1",
+        generation=1,
+        domain_id="dom-pub",
+        role="agent",
+        artifact_digest="a" * 64,
+        memory_mb=128,
+        allow_guest_docker=True,
+        permitted_egress=frozenset(),
+    )
+
+    # S27: Old sbx version (< 0.55.0) MUST fail closed
+    def old_ver_runner(cmd):
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="sbx version v0.54.9\n", stderr=""
+        )
+
+    with pytest.raises(RuntimeError, match="S27 gate failed"):
+        SbxComputeProvider(runner=old_ver_runner).provision(spec)
+
+    # S24: Enabled SSH agent forwarding MUST fail closed
+    def ssh_on_runner(cmd):
+        if cmd[1] == "version":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="sbx version v0.57.0\n", stderr=""
+            )
+        if cmd[1:4] == ["settings", "get", "ssh.agentForwardingEnabled"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="false\n", stderr="")
+
+    with pytest.raises(RuntimeError, match="S24 gate failed"):
+        SbxComputeProvider(runner=ssh_on_runner).provision(spec)
+
+    # Hardened posture passes and issues strictly mountless --skills=off create
+    recorded: list[list[str]] = []
+
+    def hardened_runner(cmd):
+        recorded.append(list(cmd))
+        if cmd[1] == "version":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="sbx version v0.57.0\n", stderr=""
+            )
+        if cmd[1:3] == ["settings", "get"]:
+            val = "off" if cmd[3] == "skills.defaultMode" else "false"
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{val}\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    provider = SbxComputeProvider(runner=hardened_runner)
+    binding = provider.provision(spec)
+    assert binding.provider_runtime_id == "plex-wl-1-g1"
+    create_cmd = next(c for c in recorded if c[1] == "create")
+    assert create_cmd == [
+        "sbx",
+        "create",
+        "--name",
+        "plex-wl-1-g1",
+        "--skills=off",
+        "shell",
+    ]
+    assert provider.inspect(binding)
+    provider.destroy(binding)
+    assert not provider.inspect(binding)
