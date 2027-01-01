@@ -1,0 +1,157 @@
+# Standalone Security, Tailscale Serve & Egress Platform (Decoupled from Plex)
+#
+# Runs once per host. Any application stack (Plex, dashboards, future apps) simply attaches
+# to the shared `gateway_apps` (internal: true) and optional `gateway_egress` (internal: true)
+# networks and registers its route via the simple Control Plane REST API:
+#
+#   POST   https://<tailnet-host>:8444/v1/apps
+#   GET    https://<tailnet-host>:8444/v1/apps
+#   DELETE https://<tailnet-host>:8444/v1/apps/{app_id}
+#   GET    https://<tailnet-host>:8444/v1/audit
+#
+# Start:
+#   PLATFORM_TAILSCALE_HOST=plex-ingress.<your-tailnet>.ts.net \
+#   PLATFORM_OWNER_EMAIL=you@example.com \
+#   docker compose -f gateway_stack/docker-compose.yml up -d --build
+
+services:
+  platform-tailscale:
+    image: tailscale/tailscale@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+      - /var/run/tailscale:noexec,nosuid,size=8m
+    cpus: 0.5
+    mem_limit: 192m
+    pids_limit: 64
+    hostname: "${PLATFORM_TAILSCALE_HOSTNAME:-plex-ingress}"
+    environment:
+      TS_STATE_DIR: "/var/lib/tailscale"
+      TS_USERSPACE: "true"
+      TS_AUTH_ONCE: "true"
+      TS_AUTHKEY: "file:/run/secrets/tailscale_authkey"
+      TS_SERVE_CONFIG: "/etc/tailscale/serve-config.json"
+      TS_EXTRA_ARGS: "--advertise-tags=tag:plex-ingress --accept-routes=false --ssh=false"
+    volumes:
+      - platform_tailscale_state:/var/lib/tailscale:rw
+      - ./serve-config.json:/etc/tailscale/serve-config.json:ro
+      - "${HOME}/.config/plex/server-secrets/tailscale_authkey:/run/secrets/tailscale_authkey:ro"
+    networks:
+      - platform_ingress
+      - platform_wan
+    depends_on:
+      - platform-caddy
+
+  platform-caddy:
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,uid=10001,gid=10001,size=16m
+      - /config:noexec,nosuid,uid=10001,gid=10001,size=16m
+      - /data:noexec,nosuid,uid=10001,gid=10001,size=16m
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 64
+    environment:
+      PLATFORM_TAILSCALE_HOST: "${PLATFORM_TAILSCALE_HOST:?Set PLATFORM_TAILSCALE_HOST}"
+      PLATFORM_OWNER_EMAIL: "${PLATFORM_OWNER_EMAIL:?Set PLATFORM_OWNER_EMAIL}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      - platform_ingress
+      - platform_control_net
+    depends_on:
+      - platform-control
+
+  platform-control:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    cpus: 0.5
+    mem_limit: 192m
+    pids_limit: 64
+    environment:
+      PLATFORM_ADMIN_TOKEN_FILE: "/run/secrets/admin_token"
+      PLATFORM_PUBLIC_BASE_URL: "https://${PLATFORM_TAILSCALE_HOST:?Set PLATFORM_TAILSCALE_HOST}"
+      PLATFORM_STATE_FILE: "/var/lib/platform/routes.json"
+      PLATFORM_AUDIT_LOG: "/var/log/platform/audit.jsonl"
+      PLATFORM_KILL_SWITCH_FILE: "/run/platform-control/KILL_SWITCH"
+      PLATFORM_CONTROL_PORT: "8091"
+      PLATFORM_PROXY_PORT: "8090"
+    volumes:
+      - "${HOME}/.config/plex/server-secrets/admin_token:/run/secrets/admin_token:ro"
+      - "${HOME}/.config/plex/control:/run/platform-control:ro"
+      - platform_state:/var/lib/platform:rw
+      - platform_audit:/var/log/platform:rw
+    networks:
+      - platform_control_net
+      - gateway_apps
+
+  platform-egress:
+    image: ubuntu/squid@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
+    restart: unless-stopped
+    read_only: true
+    user: "13:13"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,uid=13,gid=13,size=16m
+      - /run/squid:noexec,nosuid,uid=13,gid=13,size=8m
+      - /var/spool/squid:noexec,nosuid,uid=13,gid=13,size=16m
+      - /var/log/squid:noexec,nosuid,uid=13,gid=13,size=16m
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 64
+    entrypoint: ["/usr/sbin/squid"]
+    command: ["-N", "-f", "/etc/squid/squid.conf"]
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+    networks:
+      - gateway_egress
+      - platform_wan
+
+networks:
+  platform_ingress:
+    driver: bridge
+    internal: true
+  platform_control_net:
+    driver: bridge
+    internal: true
+  # Named shared attachment networks — app stacks attach as `external: true` (both internal: true!)
+  gateway_apps:
+    name: gateway_apps
+    driver: bridge
+    internal: true
+  gateway_egress:
+    name: gateway_egress
+    driver: bridge
+    internal: true
+  platform_wan:
+    driver: bridge
+
+volumes:
+  platform_tailscale_state:
+  platform_state:
+  platform_audit:

@@ -1,0 +1,122 @@
+# Pure Plex Application Stack (Decoupled from Security / Tailscale / Caddy / Squid!)
+#
+# Runs ONLY plex-app and plex-broker. Attaches to the standalone Security Platform's
+# internal networks (`gateway_apps` and `gateway_egress`) with zero host ports published.
+#
+# Start after gateway_stack is running:
+#   PLEX_TAILSCALE_HOST=plex-ingress.<your-tailnet>.ts.net \
+#   docker compose -f docker-compose.plex-app.yml up -d --build
+#
+# Then register Plex on the Security Platform API (one command):
+#   python3 -m gateway_stack.control.client \
+#     --url "https://${PLEX_TAILSCALE_HOST}:8444" \
+#     --token-file ~/.config/plex/server-secrets/admin_token \
+#     register plex http://plex-app:8081 you@example.com --default
+
+services:
+  plex-app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    command: ["python", "-m", "plex.server.app"]
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    cpus: 1.0
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      TZ: "${TZ:-America/New_York}"
+      PLEX_APP_HOST: "0.0.0.0"
+      PLEX_APP_PORT: "8081"
+      PLEX_DAILY_DIR: "/data/daily"
+      PLEX_ROUTINES_DIR: "/data/routines"
+      PLEX_DISABLE_PY_ROUTINES: "1"
+      PLEX_AUTH_TOKEN_FILE: "/run/secrets/auth_token"
+      PLEX_SESSION_SECRET_FILE: "/run/secrets/session_secret"
+      PLEX_BROKER_TOKEN_FILE: "/run/secrets/broker_token"
+      PLEX_BROKER_URL: "http://plex-broker:8082"
+      PLEX_ALLOWED_ORIGINS: "https://${PLEX_TAILSCALE_HOST:?Set PLEX_TAILSCALE_HOST}"
+      PLEX_TRUST_PROXY_USER: "1"
+      PLEX_ALLOWED_USERS_FILE: "/run/secrets/allowed_users"
+      PLEX_REQUIRE_HTTPS: "1"
+      PLEX_KILL_SWITCH_FILE: "/run/plex-control/KILL_SWITCH"
+    volumes:
+      - ./daily:/data/daily:rw
+      - ./routines:/data/routines:ro
+      - "${HOME}/.config/plex/server-secrets/auth_token:/run/secrets/auth_token:ro"
+      - "${HOME}/.config/plex/server-secrets/session_secret:/run/secrets/session_secret:ro"
+      - "${HOME}/.config/plex/server-secrets/broker_token:/run/secrets/broker_token:ro"
+      - "${HOME}/.config/plex/server-secrets/oidc_allowed_emails:/run/secrets/allowed_users:ro"
+      - "${HOME}/.config/plex/control:/run/plex-control:ro"
+    networks:
+      - gateway_apps
+      - plex_broker_net
+    depends_on:
+      - plex-broker
+
+  plex-broker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    command: ["python", "-m", "plex.server.broker"]
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=32m
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      TZ: "${TZ:-America/New_York}"
+      HOME: "/home/plex"
+      PLEX_CONFIG_DIR: "/home/plex/.config/plex"
+      PLEX_TOKEN_DIR: "/var/lib/plex-tokens"
+      PLEX_NON_INTERACTIVE: "1"
+      PLEX_BROKER_HOST: "0.0.0.0"
+      PLEX_BROKER_PORT: "8082"
+      PLEX_BROKER_TOKEN_FILE: "/run/secrets/broker_token"
+      PLEX_ADMIN_TOKEN_FILE: "/run/secrets/admin_token"
+      PLEX_BROKER_AUDIT_LOG: "/var/log/plex-audit/broker.jsonl"
+      PLEX_KILL_SWITCH_FILE: "/run/plex-control/KILL_SWITCH"
+      HTTPS_PROXY: "http://platform-egress:3128"
+      HTTP_PROXY: "http://platform-egress:3128"
+      NO_PROXY: "localhost,127.0.0.1,plex-broker,plex-app"
+    volumes:
+      - "${HOME}/.config/plex/config.json:/home/plex/.config/plex/config.json:ro"
+      - "${HOME}/.credentials/token.json:/home/plex/.credentials/token.json:ro"
+      - "${HOME}/.credentials/token.pickle:/home/plex/.credentials/token.pickle:ro"
+      - "${HOME}/.config/plex/server-secrets/broker_token:/run/secrets/broker_token:ro"
+      - "${HOME}/.config/plex/server-secrets/admin_token:/run/secrets/admin_token:ro"
+      - "${HOME}/.config/plex/control:/run/plex-control:ro"
+      - broker_tokens:/var/lib/plex-tokens:rw
+      - broker_audit:/var/log/plex-audit:rw
+      - broker_cache:/app/cache_files/calendar:rw
+    networks:
+      - plex_broker_net
+      - gateway_egress
+
+networks:
+  gateway_apps:
+    external: true
+  gateway_egress:
+    external: true
+  plex_broker_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  broker_audit:
+  broker_cache:
+  broker_tokens:

@@ -1,0 +1,76 @@
+# Standalone Security Platform Edge (Caddy v2) — decoupled from all applications.
+#
+# :8443 (App Origin, via Tailscale Serve :443)  -> platform-control:8090 (Data-Plane Proxy)
+# :8444 (Admin Origin, via Tailscale Serve :8444) -> platform-control:8091 (Control Plane API /v1/*)
+
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+(security_headers_https) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		-Server
+	}
+}
+
+# 1. App Data-Plane Origin (:8443)
+:8443 {
+	import security_headers_https
+	request_body {
+		max_size 256KB
+	}
+
+	@bad_host not host {$PLATFORM_TAILSCALE_HOST}
+	handle @bad_host {
+		respond 403
+	}
+
+	@unauthorized_user not header Tailscale-User-Login {$PLATFORM_OWNER_EMAIL}
+	handle @unauthorized_user {
+		respond 401
+	}
+
+	handle {
+		reverse_proxy platform-control:8090 {
+			header_up -X-Auth-Request-User
+			header_up -X-Auth-Request-Email
+			header_up -X-Forwarded-User
+			header_up -X-Plex-Verified-User
+			header_up X-Platform-User {http.request.header.Tailscale-User-Login}
+		}
+	}
+}
+
+# 2. Separate Platform Admin & Control Plane Origin (:8444)
+:8444 {
+	import security_headers_https
+	request_body {
+		max_size 64KB
+	}
+
+	@bad_host not host {$PLATFORM_TAILSCALE_HOST}
+	handle @bad_host {
+		respond 403
+	}
+
+	@unauthorized_user not header Tailscale-User-Login {$PLATFORM_OWNER_EMAIL}
+	handle @unauthorized_user {
+		respond 401
+	}
+
+	@control_api path /v1/*
+	handle @control_api {
+		reverse_proxy platform-control:8091 {
+			header_up X-Platform-Admin {http.request.header.Tailscale-User-Login}
+		}
+	}
+	respond 404
+}

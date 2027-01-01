@@ -43,7 +43,14 @@ jobs:
           python3 - <<'PY'
           import json, pathlib, re
 
-          for path_str in ("docker/Dockerfile", "docker-compose.yml", "docker-compose.tailscale.yml"):
+          for path_str in (
+              "docker/Dockerfile",
+              "docker-compose.yml",
+              "docker-compose.tailscale.yml",
+              "docker-compose.plex-app.yml",
+              "gateway_stack/Dockerfile",
+              "gateway_stack/docker-compose.yml",
+          ):
               text = pathlib.Path(path_str).read_text(encoding="utf-8")
               for m in re.finditer(r"(?:^FROM\s+|^\s*image:\s*)(\S+)", text, re.M):
                   img = m.group(1).strip("'\"")
@@ -63,10 +70,11 @@ jobs:
           lock = pathlib.Path("docker/requirements.lock").read_text(encoding="utf-8")
           assert "--hash=sha256:" in lock, "requirements.lock missing SHA-256 hashes"
 
-          serve_cfg = json.loads(pathlib.Path("docker/tailscale/serve-config.json").read_text(encoding="utf-8"))
-          funnel = serve_cfg.get("AllowFunnel", {})
-          if any(funnel.values()):
-              raise SystemExit(f"Funnel must be disabled in serve-config.json: {funnel}")
+          for serve_path in ("docker/tailscale/serve-config.json", "gateway_stack/serve-config.json"):
+              serve_cfg = json.loads(pathlib.Path(serve_path).read_text(encoding="utf-8"))
+              funnel = serve_cfg.get("AllowFunnel", {})
+              if any(funnel.values()):
+                  raise SystemExit(f"Funnel must be disabled in {serve_path}: {funnel}")
 
           print("Supply-chain pinning, workflow SHA pinning & Funnel-off checks passed.")
           PY
@@ -77,15 +85,20 @@ jobs:
             bash -n "$f"
           done
 
-      - name: Validate Caddy configurations (Phase 1, OIDC, Phase 2 Tailscale)
+      - name: Validate Caddy configurations (Phase 1, OIDC, Phase 2, Standalone Gateway)
         run: |
           CADDY_IMG="caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
           docker run --rm -v "$PWD/docker/Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMG" caddy validate --config /etc/caddy/Caddyfile
           docker run --rm -v "$PWD/docker/Caddyfile.oauth:/etc/caddy/Caddyfile:ro" "$CADDY_IMG" caddy validate --config /etc/caddy/Caddyfile
           docker run --rm -e PLEX_TAILSCALE_HOST=plex-ingress.tail.ts.net -e PLEX_OWNER_EMAIL=owner@example.com \
             -v "$PWD/docker/Caddyfile.tailscale:/etc/caddy/Caddyfile:ro" "$CADDY_IMG" caddy validate --config /etc/caddy/Caddyfile
+          docker run --rm -e PLATFORM_TAILSCALE_HOST=plex-ingress.tail.ts.net -e PLATFORM_OWNER_EMAIL=owner@example.com \
+            -v "$PWD/gateway_stack/Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMG" caddy validate --config /etc/caddy/Caddyfile
 
       - name: Validate Docker Compose configs
         run: |
           docker compose -f docker-compose.yml config --quiet
           PLEX_TAILSCALE_HOST=plex-ingress.tail.ts.net docker compose -f docker-compose.tailscale.yml config --quiet
+          PLEX_TAILSCALE_HOST=plex-ingress.tail.ts.net docker compose -f docker-compose.plex-app.yml config --quiet
+          PLATFORM_TAILSCALE_HOST=plex-ingress.tail.ts.net PLATFORM_OWNER_EMAIL=owner@example.com \
+            docker compose -f gateway_stack/docker-compose.yml config --quiet
