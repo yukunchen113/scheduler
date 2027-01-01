@@ -75,3 +75,23 @@ Executed on a disposable, strictly mountless, `--skills=off` microVM (`plex-eval
 - [`plex/control_plane/sbx_provider.py`](../plex/control_plane/sbx_provider.py) — Hardened `SbxComputeProvider` adapter with fail-closed `sbx >= 0.55.0` & `S24` posture verification.
 - [`plex/control_plane/controller.py`](../plex/control_plane/controller.py) — `SecurityControlPlane` enforcing invariants `I1–I11`.
 - [`tests/unit/test_control_plane_invariants.py`](../tests/unit/test_control_plane_invariants.py) — Adversarial invariant falsification + `SbxComputeProvider` unit tests.
+
+---
+
+## 6. One-Step Hardened Agent Sandbox CLI (`plex-sandbox`)
+
+[`scripts/agent_sandbox.sh`](../scripts/agent_sandbox.sh) (symlinked at `~/.local/bin/plex-sandbox`) wraps every security check, creation, attach, and wipe step into one command:
+
+```bash
+# Mountless shell sandbox pinned to audited @sha256 digest, auto-wiped on exit:
+plex-sandbox --agent shell \
+  --kit-digest docker.io/sbx/shell@sha256:bebcacc257b4c23cef012951a169b96d59735f0f62e076ae214928a09832a204 \
+  --allow-unsigned-pinned-digest --ephemeral
+
+# Disposable shallow repo clone (hooks stripped) + explicit single-host API allowlist:
+plex-sandbox --agent claude --clone /path/to/repo --allow api.anthropic.com --ephemeral
+
+# List / wipe:
+plex-sandbox --list
+plex-sandbox --wipe <sandbox-name>
+```
