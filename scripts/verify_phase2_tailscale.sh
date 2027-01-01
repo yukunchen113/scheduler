@@ -71,26 +71,54 @@ app_env="$(docker inspect plan_and_execute-plex-app-1 --format '{{json .Config.E
 printf '%s' "$app_env" | grep -q '"PLEX_REQUIRE_HTTPS=1"' && pass "S29 plex-app enforces PLEX_REQUIRE_HTTPS=1 (Secure cookies)" || fail "S29 PLEX_REQUIRE_HTTPS != 1"
 printf '%s' "$app_env" | grep -q '"PLEX_TRUST_PROXY_USER=1"' && pass "S15 plex-app enforces proxy user verification" || fail "S15 PLEX_TRUST_PROXY_USER != 1"
 
-# Negative test inside plex-tailscale -> plex-caddy: missing header (tagged device) & wrong user (external share) denied
-docker compose -f docker-compose.tailscale.yml exec -T plex-tailscale sh -c "
-  set -e
-  c1=\$(wget -S -O /dev/null --header=\"Host: ${TS_HOST}\" http://plex-caddy:8443/api/v1/days 2>&1 | awk '/HTTP\\//{code=\$2} END{print code}')
-  c2=\$(wget -S -O /dev/null --header=\"Host: ${TS_HOST}\" --header=\"Tailscale-User-Login: outsider@example.com\" http://plex-caddy:8443/api/v1/days 2>&1 | awk '/HTTP\\//{code=\$2} END{print code}')
-  c3=\$(wget -S -O /dev/null --header=\"Host: evil.example.com\" --header=\"Tailscale-User-Login: ${OWNER_EMAIL}\" http://plex-caddy:8443/api/v1/days 2>&1 | awk '/HTTP\\//{code=\$2} END{print code}')
-  [ \"\$c1\" = \"401\" ] && [ \"\$c2\" = \"401\" ] && [ \"\$c3\" = \"403\" ]
-" && pass "S15/S16 Caddy denies tagged device (401), external share user (401), and bad Host (403)" || fail "S15/S16 Caddy failed negative header/host checks!"
+# Negative & positive tests on plex-tailscale -> plex-caddy (isolated internal caddy_ingress)
+ADMIN_TOKEN="$(tr -d '\r\n' < "$SECRETS_DIR/admin_token")"
+status_from_ts() {
+  local extra_args="$1"
+  local url="$2"
+  docker compose -f docker-compose.tailscale.yml exec -T plex-tailscale sh -c "
+    wget -S -O /dev/null ${extra_args} '${url}' 2>&1 \
+      | awk '{for(i=1;i<=NF;i++) if(\$i ~ /^HTTP\\//){code=\$(i+1)}} END{print code}'
+  "
+}
+
+c1="$(status_from_ts "--header='Host: ${TS_HOST}'" "http://plex-caddy:8443/api/v1/days")"
+[[ "$c1" == "401" ]] && pass "S15 missing Tailscale-User-Login (tagged device) denied -> 401" || fail "S15 expected 401, got $c1"
+
+c2="$(status_from_ts "--header='Host: ${TS_HOST}' --header='Tailscale-User-Login: outsider@example.com'" "http://plex-caddy:8443/api/v1/days")"
+[[ "$c2" == "401" ]] && pass "S15 external share user denied -> 401" || fail "S15 expected 401, got $c2"
+
+c3="$(status_from_ts "--header='Host: evil.example.com' --header='Tailscale-User-Login: ${OWNER_EMAIL}'" "http://plex-caddy:8443/api/v1/days")"
+[[ "$c3" == "403" ]] && pass "S16 disallowed Host header denied -> 403" || fail "S16 expected 403, got $c3"
+
+c4="$(status_from_ts "--header='Host: ${TS_HOST}' --header='Tailscale-User-Login: ${OWNER_EMAIL}'" "http://plex-caddy:8443/admin/v1/audit")"
+[[ "$c4" == "403" ]] && pass "S29 /admin/* blocked on App Origin (:8443) -> 403" || fail "S29 expected 403, got $c4"
+
+c5="$(status_from_ts "--header='Host: ${TS_HOST}' --header='Tailscale-User-Login: ${OWNER_EMAIL}'" "http://plex-caddy:8444/admin/v1/audit")"
+[[ "$c5" == "401" ]] && pass "S07/S29 Admin Origin (:8444) still requires admin_token -> 401" || fail "S07/S29 expected 401, got $c5"
+
+c6="$(status_from_ts "--header='Host: ${TS_HOST}' --header='Tailscale-User-Login: ${OWNER_EMAIL}' --header='Authorization: Bearer ${ADMIN_TOKEN}'" "http://plex-caddy:8444/admin/v1/audit")"
+[[ "$c6" == "200" ]] && pass "S29 Admin Origin (:8444) with owner identity + admin_token -> 200" || fail "S29 expected 200, got $c6"
+
+c7="$(status_from_ts "--header='Host: ${TS_HOST}' --header='Tailscale-User-Login: ${OWNER_EMAIL}'" "http://plex-caddy:8443/api/v1/days")"
+[[ "$c7" == "200" ]] && pass "S15 authorized owner via Tailscale Serve -> 200" || fail "S15 expected 200, got $c7"
+
+c8="$(status_from_ts "--header='Host: ${TS_HOST}' --header='Tailscale-User-Login: ${OWNER_EMAIL}'" "http://plex-caddy:8443/api/v1/tasks/google")"
+[[ "$c8" == "200" ]] && pass "Functional live Google Tasks over Phase 2 stack via Squid -> 200" || fail "Expected 200, got $c8"
 
 # ---------------------------------------------------------------------------
-# S18 — Kill switch freezes App & Broker over Phase 2 ingress
+# S18 — Kill switch freezes App & Broker over Phase 2 ingress while keeping Admin Audit open
 # ---------------------------------------------------------------------------
+trap 'rm -f "$CONTROL_DIR/KILL_SWITCH" 2>/dev/null || true' EXIT
 touch "$CONTROL_DIR/KILL_SWITCH"
 sleep 1
-trap 'rm -f "$CONTROL_DIR/KILL_SWITCH" 2>/dev/null || true' EXIT
-if [[ -n "$TS_HOST" ]]; then
-  code="$(curl -s -o /dev/null -w '%{http_code}' "https://${TS_HOST}/api/v1/days" || echo '000')"
-  [[ "$code" == "503" ]] && pass "S18 kill switch freezes https://${TS_HOST} -> 503" || fail "S18 expected 503 on https://${TS_HOST}, got $code"
-fi
+k_app="$(status_from_ts "--header='Host: ${TS_HOST}' --header='Tailscale-User-Login: ${OWNER_EMAIL}'" "http://plex-caddy:8443/api/v1/days")"
+k_admin="$(status_from_ts "--header='Host: ${TS_HOST}' --header='Tailscale-User-Login: ${OWNER_EMAIL}' --header='Authorization: Bearer ${ADMIN_TOKEN}'" "http://plex-caddy:8444/admin/v1/audit")"
 rm -f "$CONTROL_DIR/KILL_SWITCH"
 sleep 2
+k_rec="$(status_from_ts "--header='Host: ${TS_HOST}' --header='Tailscale-User-Login: ${OWNER_EMAIL}'" "http://plex-caddy:8443/api/v1/days")"
+[[ "$k_app" == "503" && "$k_admin" == "200" && "$k_rec" == "200" ]] \
+  && pass "S18 Phase 2 kill switch freezes App (503), keeps Admin Audit (200), recovers cleanly (200)" \
+  || fail "S18 kill switch mismatch: app=$k_app admin=$k_admin recovered=$k_rec"
 
-echo "=== Phase 2 Tailscale Serve Security Checks Passed ==="
+echo "=== All Phase 2 Tailscale Serve Security Gates Passed ==="

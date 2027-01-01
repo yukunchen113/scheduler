@@ -50,7 +50,6 @@
 
 	handle {
 		reverse_proxy plex-app:8081 {
-			header_up -X-Plex-Verified-User
 			header_up -X-Auth-Request-User
 			header_up -X-Auth-Request-Email
 			header_up -X-Forwarded-User
