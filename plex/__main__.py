@@ -201,7 +201,10 @@ def main(
                 while len(update_window) > 5:
                     update_window.pop(0)
                 if any(update_window):
-                    update_process_time = time.time() + 1  # if updated lines
+                    fast_interval = 2 if source == TaskSource.NOTION else 1
+                    update_process_time = (
+                        time.time() + fast_interval
+                    )  # if updated lines
                     if is_sleep_mode:
                         print("Changing to fast update mode. Changes detected")
                     is_sleep_mode = False

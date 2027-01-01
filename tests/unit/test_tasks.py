@@ -473,3 +473,18 @@ def test_subtask_user_specified_start(str_input: str, str_output: str) -> None:
     assert (
         actual == str_output
     ), f"Expected:\n{pformat(str_output)}\n\nActual:\n{pformat(actual)}"
+
+
+def test_numbered_task_note_preserved() -> None:
+    str_input = (
+        "retro about today |untitled/13| [30]\n"
+        "-------------\n"
+        "\n"
+        "\t7:30-8:00:\tretro about today |untitled/13:0| (30)\t\n"
+        "\t1) Felt pretty good about schedule. 2) Finished key tasks.\n"
+    )
+    lines_input = [i + "\n" for i in str_input.split("\n")]
+    actual = "".join(process_daily_lines(CUR_DATESTR, lines_input))
+    assert (
+        actual == str_input
+    ), f"Expected:\n{pformat(str_input)}\n\nActual:\n{pformat(actual)}"

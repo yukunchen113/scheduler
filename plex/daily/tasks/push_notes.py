@@ -69,8 +69,18 @@ def notion_requestor():
         elif not REGULAR.empty():
             cur_queue = REGULAR
         if cur_queue:
-            update_latest_representations(cur_queue.get())
-            cur_queue.task_done()
+            try:
+                item = cur_queue.get(block=False)
+            except queue.Empty:
+                continue
+            try:
+                update_latest_representations(item)
+            except Exception as err:
+                print(f"Notion background update error: {err}")
+            finally:
+                cur_queue.task_done()
+        else:
+            time.sleep(0.05)
 
 
 def clear_queues(current_q: queue.Queue) -> None:

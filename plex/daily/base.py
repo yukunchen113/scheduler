@@ -75,73 +75,82 @@ def process_daily_lines(
     """
     TRANSFORM.clear()
     TRANSFORM.start_recording()
-    timing_lines, splitter_line, task_lines = split_lines_across_splitter(
-        lines, is_separate_splitter=True
-    )
-    timing_lines = [
-        TRANSFORM.append(line, Metadata(section=LineSection.timing))
-        for line in timing_lines
-    ]
-    if splitter_line:
-        splitter_line[0] = TRANSFORM.append(
-            splitter_line[0],
-            Metadata(
-                section=LineSection.neither,
-            ),
+    try:
+        timing_lines, splitter_line, task_lines = split_lines_across_splitter(
+            lines, is_separate_splitter=True
         )
-
-    is_use_default_source = True
-    if source == TaskSource.NOTION:
-        notion_sections = pull_tasks_from_notion(datestr)
-        if notion_sections is not None:
-            task_lines = []
-            for section in flatten_string_sections(notion_sections):
-                task_line = convert_string_section_to_config_str(section)
-                if task_line is None:
-                    raise ValueError(f"Invalid string section unrecognized: {section}")
-                task_lines.append(
-                    TRANSFORM.append(
-                        task_line,
-                        Metadata(
-                            section=LineSection.task, notion_uuid=section.notion_uuid
-                        ),
-                    )
-                )
-            is_use_default_source = False
-
-    if source == TaskSource.FILE or is_use_default_source:
-        task_lines = [
-            TRANSFORM.append(task_line, Metadata(section=LineSection.task))
-            for task_line in task_lines
+        timing_lines = [
+            TRANSFORM.append(line, Metadata(section=LineSection.timing))
+            for line in timing_lines
         ]
-    TRANSFORM.validate(timing_lines + splitter_line + task_lines)
+        if splitter_line:
+            splitter_line[0] = TRANSFORM.append(
+                splitter_line[0],
+                Metadata(
+                    section=LineSection.neither,
+                ),
+            )
 
-    date = datetime.strptime(datestr, "%Y-%m-%d").astimezone()
-    date = date.replace(**DEFAULT_START_TIME)
+        is_use_default_source = True
+        if source == TaskSource.NOTION:
+            notion_sections = pull_tasks_from_notion(datestr)
+            if notion_sections is not None:
+                task_lines = []
+                for section in flatten_string_sections(notion_sections):
+                    task_line = convert_string_section_to_config_str(section)
+                    if task_line is None:
+                        raise ValueError(
+                            f"Invalid string section unrecognized: {section}"
+                        )
+                    task_lines.append(
+                        TRANSFORM.append(
+                            task_line,
+                            Metadata(
+                                section=LineSection.task,
+                                notion_uuid=section.notion_uuid,
+                            ),
+                        )
+                    )
+                is_use_default_source = False
 
-    timing_lines, task_lines = apply_preprocessing(
-        timing_lines, task_lines, datestr=datestr
-    )
-    TRANSFORM.validate(timing_lines + splitter_line + task_lines)
+        if source == TaskSource.FILE or is_use_default_source:
+            task_lines = [
+                TRANSFORM.append(task_line, Metadata(section=LineSection.task))
+                for task_line in task_lines
+            ]
+        TRANSFORM.validate(timing_lines + splitter_line + task_lines)
 
-    timing_lines = update_templates(timing_lines, datestr=datestr, is_main_file=True)
-    TRANSFORM.validate(timing_lines + splitter_line + task_lines)
+        date = datetime.strptime(datestr, "%Y-%m-%d").astimezone()
+        date = date.replace(**DEFAULT_START_TIME)
 
-    timings, timing_lines = get_timing_from_lines(timing_lines, date)
-    TRANSFORM.validate(timing_lines + splitter_line + task_lines)
-    read_tasks = process_taskgroups_from_lines(task_lines, date)
-    if not read_tasks:
-        taskgroups = get_taskgroups_from_timing_configs(timings)
-        taskgroups = calculate_times_in_taskgroup_list(taskgroups, date)
-    else:
-        taskgroups = sync_taskgroups_with_timing(timings, read_tasks, date)
+        timing_lines, task_lines = apply_preprocessing(
+            timing_lines, task_lines, datestr=datestr
+        )
+        TRANSFORM.validate(timing_lines + splitter_line + task_lines)
 
-    new_lines = convert_taskgroups_to_lines(
-        taskgroups, timing_lines + splitter_line + task_lines, is_skip_transform=False
-    )
-    TRANSFORM.validate(new_lines)
-    TRANSFORM.stop_recording()
-    return new_lines
+        timing_lines = update_templates(
+            timing_lines, datestr=datestr, is_main_file=True
+        )
+        TRANSFORM.validate(timing_lines + splitter_line + task_lines)
+
+        timings, timing_lines = get_timing_from_lines(timing_lines, date)
+        TRANSFORM.validate(timing_lines + splitter_line + task_lines)
+        read_tasks = process_taskgroups_from_lines(task_lines, date)
+        if not read_tasks:
+            taskgroups = get_taskgroups_from_timing_configs(timings)
+            taskgroups = calculate_times_in_taskgroup_list(taskgroups, date)
+        else:
+            taskgroups = sync_taskgroups_with_timing(timings, read_tasks, date)
+
+        new_lines = convert_taskgroups_to_lines(
+            taskgroups,
+            timing_lines + splitter_line + task_lines,
+            is_skip_transform=False,
+        )
+        TRANSFORM.validate(new_lines)
+        return new_lines
+    finally:
+        TRANSFORM.stop_recording()
 
 
 def sync_tasks_to_calendar(

@@ -27,6 +27,41 @@ def get_calendar():
     email = get_calendar_email()
     creds_path = get_credentials_path()
     token_path = get_token_pickle_path()
+    non_interactive = os.environ.get("PLEX_NON_INTERACTIVE", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if non_interactive:
+        import pickle
+
+        from google.auth.transport.requests import Request
+
+        if not os.path.exists(token_path):
+            raise PermissionError(
+                "Google Calendar OAuth token not found in non-interactive mode. "
+                "Run 'plex --authenticate' on the host."
+            )
+        with open(token_path, "rb") as f:
+            creds = pickle.load(f)
+        if not creds or not creds.valid:
+            if creds and creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+                try:
+                    os.makedirs(os.path.dirname(token_path), exist_ok=True)
+                    with open(token_path, "wb") as f:
+                        pickle.dump(creds, f)
+                except OSError as err:
+                    print(f"Warning: Could not persist refreshed Calendar token: {err}")
+            else:
+                raise PermissionError(
+                    "Google Calendar OAuth token expired and cannot be refreshed. "
+                    "Run 'plex --authenticate' on the host."
+                )
+        return GoogleCalendar(
+            default_calendar=email, credentials=creds, save_token=False
+        )
+
     if not os.path.exists(token_path) and not os.path.exists(creds_path):
         raise FileNotFoundError(
             "Google Calendar credentials not found. Run 'plex setup' to configure Google Calendar sync, "

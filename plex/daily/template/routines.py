@@ -33,6 +33,7 @@ import glob
 import os
 import re
 import subprocess
+import sys
 from collections import defaultdict
 from typing import Optional
 
@@ -55,7 +56,10 @@ DEFAULT_TEMPLATE_SECTION = "__default__:\n"
 
 
 def get_template_base_dir():
-    return TEMPLATE_BASE_DIR
+    return os.environ.get("PLEX_ROUTINES_DIR", TEMPLATE_BASE_DIR)
+
+
+SAFE_TEMPLATE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def read_sections_from_template(
@@ -66,12 +70,20 @@ def read_sections_from_template(
     template_name: str = "",
 ) -> ReplacementsType:
     sections: ReplacementsType = {DEFAULT_TEMPLATE_SECTION: []}
-    command = f"python3.10 {filename} --datestr {datestr}"
+    command = f"{sys.executable} {filename} --datestr {datestr}"
     if is_main_file:
         command += " --is_main_file"
     if options:
         command += f" --options {options}"
     if filename.endswith(".py"):
+        if os.environ.get("PLEX_DISABLE_PY_ROUTINES", "").lower() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            raise PermissionError(
+                f"Python routine execution is disabled in server mode: '{os.path.basename(filename)}'"
+            )
         output = subprocess.run(
             command.split(),
             env=os.environ,
@@ -127,8 +139,15 @@ def process_template_lines(
     for line in lines:
         if is_template_line(line):
             dfile, section = re.findall(TEMPLATE_PATTERN, line)[0]
-            path = os.path.join(get_template_base_dir(), dfile + ".*")
-            files = glob.glob(path)
+            if not SAFE_TEMPLATE_NAME_PATTERN.fullmatch(dfile):
+                raise ValueError(f"Invalid template name: '{dfile}'")
+            base_dir = os.path.realpath(get_template_base_dir())
+            path = os.path.join(base_dir, dfile + ".*")
+            files = [
+                f
+                for f in glob.glob(path)
+                if os.path.dirname(os.path.realpath(f)) == base_dir
+            ]
             if len(files) != 1:
                 print(
                     f"pattern '{line}' returned '{files}', must be "

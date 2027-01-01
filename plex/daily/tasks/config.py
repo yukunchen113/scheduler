@@ -447,7 +447,14 @@ def process_taskgroups_from_lines(
         if task is not None:
             lines_with_level.append((task, subtask_level, line))
             level = subtask_level
-        elif re.match(TIME_FORMAT, line.strip()) is not None:
+        elif task_type == TaskType.regular and (
+            (del_task := process_task_line(line, task_type=TaskType.deletion_request))[
+                0
+            ]
+            is not None
+        ):
+            level = del_task[1] + 1
+        elif re.fullmatch(TIME_FORMAT, line.strip()) is not None:
             num_tabs, specified_time_str = re.findall(
                 r"(\t+)?({0})".format(TIME_FORMAT), line
             )[0]

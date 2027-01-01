@@ -1,5 +1,7 @@
 import functools
 import os
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -9,13 +11,94 @@ from typing import Optional, Union
 
 import requests
 from notion_client import Client
-from notion_client.errors import APIResponseError
+from notion_client.errors import APIErrorCode, APIResponseError, HTTPResponseError
 
 CREDENTIALS_BASEPATH = os.path.join(os.environ["HOME"], ".credentials/")
 from plex.config import get_notion_api_key
 
 PAGE_NAME = "Schedule"
 DATABASE = "Task Details"
+
+# Notion API allows ~3 requests/sec on average. Pace slightly below that across
+# all threads and honor Retry-After headers with exponential backoff on 429s.
+NOTION_MIN_REQUEST_INTERVAL = 0.35
+NOTION_MAX_RETRIES = 6
+NOTION_BASE_BACKOFF_SECONDS = 2.0
+
+
+class RateLimitedNotionClient(Client):
+    """Thread-safe Notion API client with request pacing and 429 Retry-After backoff."""
+
+    def __init__(
+        self,
+        *args,
+        min_request_interval: float = NOTION_MIN_REQUEST_INTERVAL,
+        max_retries: int = NOTION_MAX_RETRIES,
+        base_backoff: float = NOTION_BASE_BACKOFF_SECONDS,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self._rate_lock = threading.Lock()
+        self._next_allowed_time = 0.0
+        self._min_request_interval = min_request_interval
+        self._max_retries = max_retries
+        self._base_backoff = base_backoff
+
+    def _wait_for_slot(self) -> None:
+        while True:
+            with self._rate_lock:
+                now = time.monotonic()
+                wait = self._next_allowed_time - now
+                if wait <= 0:
+                    self._next_allowed_time = now + self._min_request_interval
+                    return
+            time.sleep(wait)
+
+    def _push_back_next_allowed(self, delay: float) -> None:
+        with self._rate_lock:
+            target = time.monotonic() + delay
+            if target > self._next_allowed_time:
+                self._next_allowed_time = target
+
+    def request(
+        self,
+        path: str,
+        method: str,
+        query=None,
+        body=None,
+        auth=None,
+    ):
+        for attempt in range(self._max_retries + 1):
+            self._wait_for_slot()
+            try:
+                return super().request(path, method, query=query, body=body, auth=auth)
+            except HTTPResponseError as err:
+                is_rate_limited = (
+                    err.status == 429
+                    or getattr(err, "code", None) == APIErrorCode.RateLimited
+                )
+                if not is_rate_limited or attempt >= self._max_retries:
+                    raise
+
+                retry_after = None
+                if getattr(err, "headers", None):
+                    raw_retry = err.headers.get("retry-after")
+                    if raw_retry is not None:
+                        try:
+                            retry_after = float(raw_retry)
+                        except ValueError:
+                            retry_after = None
+
+                delay = (
+                    max(retry_after, self._min_request_interval)
+                    if retry_after is not None
+                    else self._base_backoff * (2**attempt)
+                )
+                print(
+                    f"Notion API rate limited (429). Retrying in {delay:.1f}s "
+                    f"(attempt {attempt + 1}/{self._max_retries})..."
+                )
+                self._push_back_next_allowed(delay)
 
 
 def get_secret():
@@ -33,7 +116,7 @@ def get_secret():
 
 @functools.cache
 def get_client() -> Client:
-    return Client(auth=get_secret())
+    return RateLimitedNotionClient(auth=get_secret())
 
 
 class PageNotFoundError(ValueError):

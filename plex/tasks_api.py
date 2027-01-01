@@ -21,12 +21,22 @@ SCOPES = ["https://www.googleapis.com/auth/tasks"]
 def get_task_service():
     creds = None
     credentials_token_file = get_token_json_path()
+    non_interactive = os.environ.get("PLEX_NON_INTERACTIVE", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     if os.path.exists(credentials_token_file):
         creds = Credentials.from_authorized_user_file(credentials_token_file, SCOPES)
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
         else:
+            if non_interactive:
+                raise PermissionError(
+                    "Google Tasks OAuth token is missing or cannot be refreshed in "
+                    "non-interactive mode. Run 'plex --authenticate' on the host."
+                )
             client_secrets = get_credentials_path()
             if not os.path.exists(client_secrets):
                 raise FileNotFoundError(
@@ -35,9 +45,12 @@ def get_task_service():
                 )
             flow = InstalledAppFlow.from_client_secrets_file(client_secrets, SCOPES)
             creds = flow.run_local_server(port=0)
-        os.makedirs(os.path.dirname(credentials_token_file), exist_ok=True)
-        with open(credentials_token_file, "w") as token:
-            token.write(creds.to_json())
+        try:
+            os.makedirs(os.path.dirname(credentials_token_file), exist_ok=True)
+            with open(credentials_token_file, "w") as token:
+                token.write(creds.to_json())
+        except OSError as err:
+            print(f"Warning: Could not persist refreshed Tasks token: {err}")
     service = build("tasks", "v1", credentials=creds)
     return service
 

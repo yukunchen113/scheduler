@@ -149,18 +149,41 @@ def get_credentials_path() -> str:
     )
 
 
+def _resolve_writable_token_path(seed_path: str, filename: str) -> str:
+    """When PLEX_TOKEN_DIR is set (e.g. inside plex-broker), persist refreshed tokens
+    in a dedicated writable directory seeded from read-only host credentials.
+    """
+    token_dir = os.environ.get("PLEX_TOKEN_DIR")
+    if not token_dir:
+        return seed_path
+    target_dir = Path(token_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / filename
+    if not target.exists() and os.path.exists(seed_path):
+        import shutil
+
+        shutil.copyfile(seed_path, target)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    return str(target)
+
+
 def get_token_json_path() -> str:
     cfg = load_config()
-    return cfg.get("calendar", {}).get(
+    seed = cfg.get("calendar", {}).get(
         "token_json", str(get_config_dir() / "token.json")
     )
+    return _resolve_writable_token_path(seed, "token.json")
 
 
 def get_token_pickle_path() -> str:
     cfg = load_config()
-    return cfg.get("calendar", {}).get(
+    seed = cfg.get("calendar", {}).get(
         "token_pickle", str(get_config_dir() / "token.pickle")
     )
+    return _resolve_writable_token_path(seed, "token.pickle")
 
 
 def get_notion_api_key() -> Optional[str]:
