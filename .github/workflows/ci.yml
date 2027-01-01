@@ -1,0 +1,84 @@
+name: CI & Security Gate Checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - file_as_backup
+
+permissions:
+  contents: read
+
+jobs:
+  unit-and-security-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install hash-verified runtime deps + pytest (S09)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-deps --require-hashes -r docker/requirements.lock
+          pip install --no-deps -e .
+          pip install pytest
+
+      - name: Run full unit & security invariant test suite
+        run: pytest -v
+
+  static-supply-chain-and-configs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enforce @sha256 image pinning & pip --require-hashes (S09)
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+
+          for path_str in ("docker/Dockerfile", "docker-compose.yml", "docker-compose.tailscale.yml"):
+              text = pathlib.Path(path_str).read_text(encoding="utf-8")
+              for m in re.finditer(r"(?:^FROM\s+|^\s*image:\s*)(\S+)", text, re.M):
+                  img = m.group(1).strip("'\"")
+                  if "@sha256:" not in img:
+                      raise SystemExit(f"Unpinned image in {path_str}: {img}")
+
+          dockerfile = pathlib.Path("docker/Dockerfile").read_text(encoding="utf-8")
+          assert "--require-hashes" in dockerfile, "Dockerfile missing --require-hashes"
+
+          lock = pathlib.Path("docker/requirements.lock").read_text(encoding="utf-8")
+          assert "--hash=sha256:" in lock, "requirements.lock missing SHA-256 hashes"
+
+          serve_cfg = json.loads(pathlib.Path("docker/tailscale/serve-config.json").read_text(encoding="utf-8"))
+          funnel = serve_cfg.get("AllowFunnel", {})
+          if any(funnel.values()):
+              raise SystemExit(f"Funnel must be disabled in serve-config.json: {funnel}")
+
+          print("Supply-chain pinning & Funnel-off checks passed.")
+          PY
+
+      - name: Validate shell scripts syntax
+        run: |
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: Validate Caddy configurations (Phase 1, OIDC, Phase 2 Tailscale)
+        run: |
+          CADDY_IMG="caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
+          docker run --rm -v "$PWD/docker/Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMG" caddy validate --config /etc/caddy/Caddyfile
+          docker run --rm -v "$PWD/docker/Caddyfile.oauth:/etc/caddy/Caddyfile:ro" "$CADDY_IMG" caddy validate --config /etc/caddy/Caddyfile
+          docker run --rm -e PLEX_TAILSCALE_HOST=plex-ingress.tail.ts.net -e PLEX_OWNER_EMAIL=owner@example.com \
+            -v "$PWD/docker/Caddyfile.tailscale:/etc/caddy/Caddyfile:ro" "$CADDY_IMG" caddy validate --config /etc/caddy/Caddyfile
+
+      - name: Validate Docker Compose configs
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          PLEX_TAILSCALE_HOST=plex-ingress.tail.ts.net docker compose -f docker-compose.tailscale.yml config --quiet

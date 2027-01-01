@@ -83,52 +83,33 @@ flowchart TD
 | **S06 — External secret handling** (`R4`, `I6`) | **PARTIAL** | Live-verified zero server tokens in `Env`, zero Google/Notion creds in `plex-app`, exact 3-file `:ro` mount in `plex-broker` (no `credentials.json`, no `notion-api-key`), zero raw tokens in `/admin/v1/audit`. **Gap:** Real personal Google OAuth tokens used (not dummy creds); static tokens without short-lived rotation. |
 | **S07 — Workload identities & grants** (`R4`, `I1/I2`) | **PARTIAL** | Live-verified distinct `auth_token`, `broker_token`, `admin_token`: cross-realm tokens rejected (`401`); Admin Origin `:8444` requires BOTH Tailscale owner identity AND `admin_token`. **Gap:** Static tokens rather than short-lived instance-scoped credentials/grants (`SPIRE` deferred). |
 | **S08 — Runtime limits** (`R6`, `I7`) | **PASS (Phase 1 & 2)** | Live-verified Docker enforces non-zero `Memory`, `NanoCpus`, `PidsLimit`; >256 KB POST rejected (`413`) at Caddy; unit-tested login sliding-window rate limiter (`429`). |
-| **S09 — Supply-chain pinning** (`R1/R7`, `I1/I3`) | **PARTIAL** | Live-verified running Caddy, Squid, and Tailscale (`v1.104.7`) images pinned by `@sha256` digest; Python base image pinned by `@sha256` and deps pinned in `docker/requirements.lock`. **Gap:** No `pip --require-hashes` wheel hash verification or SBOM yet. |
+| **S09 — Supply-chain pinning** (`R1/R7`, `I1/I3`) | **PASS (Phase 2.5)** | Live-verified running Caddy, Squid, and Tailscale (`v1.104.7`) images pinned by `@sha256` digest; Python base image pinned by `@sha256`; all 41 Python runtime packages verified with `pip --require-hashes` (`docker/requirements.lock`) and enforced in CI (`.github/workflows/ci.yml`). |
 | **S10 — Independent audit** (`R9`, `I8/I9`) | **PASS (Phase 1 & 2)** | Live-verified `broker_audit` volume is unmounted from `plex-app`; denied (`401`) & allowed (`200`) operations recorded in JSONL and readable only on Admin Origin (`:8444`) with owner identity + `admin_token`, secret-free. |
-| **S11 — Recovery & cleanup** (`R5/R6/R9`, `I4/I7/I9`) | **DEFERRED** | Static Compose stack; desired-vs-observed reconciliation and generation fencing belong to Phase 3 control plane. |
-| **S12, S13, S14, S15, S16, S30 — Tailscale Serve & Policy** | **PASS (Phase 2) / PARTIAL (S17/GitOps)** | Live-verified least-privilege `grants` policy applied (`tag:plex-ingress` has zero outbound access, allow-all removed, Funnel disabled); one-use `tag:plex-ingress` auth key; zero host ports on `plex-caddy` (`internal: true` `caddy_ingress`); valid Let's Encrypt HTTPS cert on `plex-ingress.<your-tailnet>.ts.net`; missing `Tailscale-User-Login` (tagged device) → `401`, external share user → `401`, bad `Host` → `403`, owner → `200`. **Gap:** Automated GitOps CI apply & bounded open-stream revocation (`S17`) pending Phase 3. |
+| **S11 — Recovery & cleanup** (`R5/R6/R9`, `I4/I7/I9`) | **PARTIAL (Control Plane model verified)** | Static Compose stack for Plex; Phase 3 `SecurityControlPlane` (`plex/control_plane/`) enforces quarantine + budget retention on failed teardown (`test_control_plane_invariants.py`). |
+| **S12, S13, S14, S15, S16, S30 — Tailscale Serve & Policy** | **PASS (Phase 2) / PARTIAL (S17/GitOps)** | Live-verified least-privilege `grants` policy applied (`tag:plex-ingress` has zero outbound access, allow-all removed, Funnel disabled); one-use `tag:plex-ingress` auth key; zero host ports on `plex-caddy` (`internal: true` `caddy_ingress`); valid Let's Encrypt HTTPS cert on `plex-ingress.<your-tailnet>.ts.net`; missing `Tailscale-User-Login` (tagged device) → `401`, external share user → `401`, bad `Host` → `403`, owner → `200`. **Gap:** Automated GitOps CI apply (needs 3 GitHub Secrets) & bounded open-stream revocation (`S17`, modeled in `InMemoryIngressGateway`). |
 | **S18 — Route lifecycle & kill switch** (`R3/R5/R9`, `I4/I8/I9`) | **PASS (Phase 2)** | Live-verified `tailscale serve status --json` shows zero Funnel listeners; `touch ~/.config/plex/control/KILL_SWITCH` freezes Phase 2 App (`503`) & Broker (`503`), keeps Admin Audit (`:8444`) at `200`, recovers cleanly (`200`) on removal. |
 | **S24 — Ambient host bridges** (`R1/R4/R7`, `I1/I3/I6`) | **PASS (Phase 1 & 2)** | Live-verified zero `SSH_AUTH_SOCK`, zero `/var/run/docker.sock`, zero device passthrough, no host `$HOME` mount. |
 | **S25 — Safe consumption of data** (`R10/R1/R7`, `I10/I3`) | **PASS (Phase 1 & 2)** | Live-verified path traversal template rejected (`400`), `.py` routine subprocess execution blocked (`403` via `PLEX_DISABLE_PY_ROUTINES=1`), `TRANSFORM.stop_recording()` in `finally`. UI uses `textContent` only. |
 | **S26 — Effective network policy** (`R2/R4/R7`, `I1/I3/I6`) | **PARTIAL** | Live-verified 8 negative Squid probes (`example.com`, `169.254.169.254`, `127.0.0.1`, `[::1]`, `10.0.0.1`, `host.docker.internal`, `:80`, plain HTTP → all `403`). **Gap:** Synthetic same-IP, redirect, DNS rebinding, and QUIC/UDP lab tests pending dedicated test host. |
-| **S27 — Patched host baseline** (`R1/R4/R9`, `I1/I6/I9`) | **PASS (Phase 2)** | Host upgraded to Docker Desktop `4.99.0` (Engine `29.9.3`, `>= 4.97.0`) and Tailscale `v1.104.7` (`>= 1.102.3`), verified live by `verify_phase2_tailscale.sh`. |
-| **S28 — Trusted tool catalog** (`R11/R4/R7`, `I1/I2/I11`) | **DEFERRED (Phase 3)** | No autonomous agent / MCP tool execution in Plex server. |
+| **S27 — Patched host baseline** (`R1/R4/R9`, `I1/I6/I9`) | **PASS (Phase 2) / BLOCKED (Phase 3 `sbx`)** | Host upgraded to Docker Desktop `4.99.0` (Engine `29.9.3`, `>= 4.97.0`) and Tailscale `v1.104.7` (`>= 1.102.3`), verified live by `verify_phase2_tailscale.sh`. Phase 3 microVM CLI (`sbx >= 0.55.0`) not yet installed (see `docs/phase3_sandbox_evaluation.md`). |
+| **S28 — Trusted tool catalog** (`R11/R4/R7`, `I1/I2/I11`) | **PARTIAL (Control Plane verified)** | No autonomous agent in Plex server; Phase 3 `SecurityControlPlane` enforces operator-registered `ExternalService` catalog + pinned allowed operations (`test_control_plane_invariants.py`). |
 | **S29 — Browser-origin & proxy boundary** (`R3/R10/R4`, `I2/I10`) | **PASS (Phase 2)** | Live-verified separate HTTPS App (`:443`, blocks `/admin/*` → `403`) & Admin (`:8444`, requires owner + `admin_token`) origins, zero host ports, HSTS + `PLEX_REQUIRE_HTTPS=1` (`Secure` cookies), spoofed headers stripped, bad `Host` → `403`, cross-origin POST → `403`, CSP/`X-Frame-Options: DENY`/`nosniff`. |
-| **S19–S22 — Public ingress, flow, external ops, jobs** | **DEFERRED (Phase 3)** | Funnel disabled (`AllowFunnel: false`); private-vs-public `TrustDomain` separation and scheduled jobs deferred. |
-| **S23 — Operational maintenance & evidence** | **PARTIAL** | Reproducible live audit scripts (`verify_phase1_containers.sh`, `verify_phase2_tailscale.sh`) and unit tests established; periodic CI/host regression cadence pending Phase 3. |
-| **S31 — Retention, deletion & stale credentials** (`R7/R8/R9`) | **PARTIAL** | Persistent volumes inventoried (`tailscale_state`, `broker_audit`, `broker_cache`, `broker_tokens`); legacy `~/.config/plex/server.env` removed. Automated volume wipe/retention policy deferred to Phase 3. |
-| **S32 — Effect approvals & cascading failures** (`R11/R4/R6/R9`, `I2/I7/I8/I11`) | **PASS (Calendar push)** | Live-verified `calendar/plan` issues single-use `plan_id` + 64-char SHA-256 `digest` (`200`); altered digest rejected (`403`) with zero calendar mutation; replayed `plan_id` rejected (`409`); `TRANSFORM` exception state-leak fixed. |
+| **S19–S22 — Public ingress, flow, external ops, jobs** | **PARTIAL (Control Plane verified)** | Funnel disabled (`AllowFunnel: false`); Phase 3 `SecurityControlPlane` enforces private-domain public-exposure denial & exact-digest declassification transfers (`I3`/`I11`). |
+| **S23 — Operational maintenance & evidence** | **PASS (Phase 2.5)** | GitHub Actions CI (`.github/workflows/ci.yml`) runs `pytest`, `--require-hashes`, `@sha256` pinning, Funnel-off, `caddy validate`, `docker compose config`, and `bash -n` on every PR/push; live host audits in `scripts/verify_phase*.sh`. |
+| **S31 — Retention, deletion & stale credentials** (`R7/R8/R9`) | **PARTIAL** | Persistent volumes inventoried (`tailscale_state`, `broker_audit`, `broker_cache`, `broker_tokens`); legacy `~/.config/plex/server.env` removed. Automated volume wipe/retention policy deferred to Phase 3 host. |
+| **S32 — Effect approvals & cascading failures** (`R11/R4/R6/R9`, `I2/I7/I8/I11`) | **PASS (Calendar push + Control Plane)** | Live-verified `calendar/plan` issues single-use `plan_id` + 64-char SHA-256 `digest` (`200`); altered digest rejected (`403`) with zero calendar mutation; replayed `plan_id` rejected (`409`); `TRANSFORM` exception state-leak fixed; `SecurityControlPlane` enforces `I11` operator-only exact-digest approvals. |
 
 ---
 
 ## 4. Roadmap & Activation Commands
 
-### Phase 1 — Hardened Local MacBook Stack *(Active Now)*
-- UI: `http://127.0.0.1:8443` | Admin Audit: `http://127.0.0.1:8444/admin/v1/audit`
-- Optional Google OIDC (`oauth2-proxy`):
-  ```bash
-  python3 scripts/init_server_secrets.py \
-    --oidc-client-id "<WEB_CLIENT_ID>" \
-    --oidc-client-secret-file /path/to/client_secret.txt
-  PLEX_CADDYFILE=./docker/Caddyfile.oauth PLEX_TRUST_PROXY_USER=1 \
-    docker compose --profile oauth --env-file ~/.config/plex/oauth.env up -d --build
-  ```
+### Phase 1 — Hardened Local MacBook Stack
+- Run `./scripts/setup_self_hosted.sh --phase1` (or `--oauth` for Google OIDC).
 
-### Phase 2 — Private Remote Access via First-Party Tailscale Serve *(Ready — Requires Host Upgrade + Tailnet Enrollment)*
-1. Upgrade **Docker Desktop** on macOS to `>= 4.97.0` (`S27`).
-2. Apply [`tailscale/policy.hujson`](file:///Users/ychen/projects/plan_and_execute/tailscale/policy.hujson) to your Tailnet (or enable GitOps via [`.github/workflows/tailscale-acl.yml`](file:///Users/ychen/projects/plan_and_execute/.github/workflows/tailscale-acl.yml)).
-3. Create a **one-use, non-reusable** Tailscale auth key tagged `tag:plex-ingress` and install it:
-   ```bash
-   python3 scripts/init_server_secrets.py --tailscale-authkey-file /path/to/tskey.txt
-   ```
-4. Launch Phase 2 (zero host ports, isolated internal `caddy_ingress`, HTTPS + `Secure` cookies, Funnel disabled) and run the gate script:
-   ```bash
-   PLEX_TAILSCALE_HOST=plex-ingress.<your-tailnet>.ts.net \
-   PLEX_OWNER_EMAIL=yukunchen113@gmail.com \
-     docker compose -f docker-compose.tailscale.yml up -d --build
-   PLEX_TAILSCALE_HOST=plex-ingress.<your-tailnet>.ts.net ./scripts/verify_phase2_tailscale.sh
-   ```
+### Phase 2 — Private Remote Access via First-Party Tailscale Serve *(Active Now)*
+- Full click-by-click walkthrough: [`docs/self_hosted_setup.md`](./self_hosted_setup.md)
+- One-stop script: `./scripts/setup_self_hosted.sh --phase2`
 
-### Phase 3 — Always-On Host & Future Agent Sandboxes *(Deferred)*
-- Move stack to an always-on low-authority host.
-- Evaluate Docker Sandboxes (`>= 0.55.0`) / OpenShell / E2B microVMs against `S01–S11` + `S24–S28` before running any autonomous agent workloads.
+### Phase 3 — Always-On Host & MicroVM Agent Sandboxes *(Foundation Built — Awaiting Disposable MicroVM Host)*
+- Control plane domain, provider protocols & `I1–I11` falsification tests: [`plex/control_plane/`](../plex/control_plane/) + [`tests/unit/test_control_plane_invariants.py`](../tests/unit/test_control_plane_invariants.py).
+- MicroVM evaluation dossier & live `sbx >= 0.55.0` gate harness: [`docs/phase3_sandbox_evaluation.md`](./phase3_sandbox_evaluation.md) + [`scripts/evaluate_phase3_sandbox.sh`](../scripts/evaluate_phase3_sandbox.sh).

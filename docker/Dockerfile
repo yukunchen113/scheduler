@@ -9,7 +9,7 @@ WORKDIR /app
 
 # Install pinned runtime dependencies only (no dev tools)
 COPY docker/requirements.lock ./
-RUN pip install --no-cache-dir --no-deps -r requirements.lock \
+RUN pip install --no-cache-dir --no-deps --require-hashes -r requirements.lock \
     && rm -f requirements.lock
 
 COPY setup.py ./

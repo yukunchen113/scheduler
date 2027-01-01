@@ -59,7 +59,13 @@ New tailnets start with an allow-all rule (`*` → `*`). Remove it and switch to
    - Any other user or external share is denied by default.
    - Funnel `nodeAttrs`, Tailscale SSH, exit nodes, and subnet routes are absent/disabled.
 5. *(Optional)* Verify in **Preview Rules** → `tag:plex-ingress` that it displays: `tag:plex-ingress cannot access any ports on the network.`
-6. *(Optional GitOps)* To manage policy via Pull Requests, configure GitHub repository secrets `TS_OAUTH_CLIENT_ID` (scoped **only** to `policy_file:write`), `TS_OAUTH_CLIENT_SECRET`, and `TS_TAILNET` for [`.github/workflows/tailscale-acl.yml`](../.github/workflows/tailscale-acl.yml).
+6. *(Optional GitOps CI — `S12`/`S13`)* To manage policy via Pull Requests automatically:
+   - In Tailscale Admin → **Settings → Trust credentials** (OAuth clients), create an OAuth client with **ONLY** the `policy_file:write` scope (never grant device/key write scopes to the CI client).
+   - In GitHub → **Settings → Secrets and variables → Actions**, add:
+     - `TS_OAUTH_CLIENT_ID`
+     - `TS_OAUTH_CLIENT_SECRET`
+     - `TS_TAILNET` (your tailnet organization/domain shown under **Settings → General**)
+   - Protect your `main` branch so PRs run `action: test` via [`.github/workflows/tailscale-acl.yml`](../.github/workflows/tailscale-acl.yml) and only reviewed merges apply changes.
 
 ### Step 3 — Generate a One-Use, Tag-Scoped Auth Key (`S13`)
 1. Open **Settings → Keys** (`https://console.tailscale.com/admin/settings/keys`).
