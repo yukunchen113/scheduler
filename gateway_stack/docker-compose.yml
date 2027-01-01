@@ -88,8 +88,8 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=16m
     cpus: 0.5
-    mem_limit: 192m
-    pids_limit: 64
+    mem_limit: 256m
+    pids_limit: 128
     environment:
       PLATFORM_ADMIN_TOKEN_FILE: "/run/secrets/admin_token"
       PLATFORM_PUBLIC_BASE_URL: "https://${PLATFORM_TAILSCALE_HOST:?Set PLATFORM_TAILSCALE_HOST}"
@@ -100,6 +100,7 @@ services:
       PLATFORM_KILL_SWITCH_FILE: "/run/platform-control/KILL_SWITCH"
       PLATFORM_CONTROL_PORT: "8091"
       PLATFORM_PROXY_PORT: "8090"
+      PLATFORM_GRPC_PROXY_PORT: "8092"
     volumes:
       - "${HOME}/.config/plex/server-secrets/admin_token:/run/secrets/admin_token:ro"
       - "${HOME}/.config/plex/control:/run/platform-control:ro"

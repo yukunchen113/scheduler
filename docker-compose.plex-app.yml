@@ -30,11 +30,12 @@ services:
       - /tmp:noexec,nosuid,size=64m
     cpus: 1.0
     mem_limit: 256m
-    pids_limit: 64
+    pids_limit: 128
     environment:
       TZ: "${TZ:-America/New_York}"
       PLEX_APP_HOST: "0.0.0.0"
       PLEX_APP_PORT: "8081"
+      PLEX_GRPC_PORT: "50051"
       PLEX_DAILY_DIR: "/data/daily"
       PLEX_ROUTINES_DIR: "/data/routines"
       PLEX_DISABLE_PY_ROUTINES: "1"

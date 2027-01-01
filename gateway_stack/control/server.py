@@ -151,6 +151,8 @@ class RegisteredApp:
     registered_by: str
     is_default: bool = False
     realm: Realm = "app"
+    grpc_upstream_host: Optional[str] = None
+    grpc_upstream_port: Optional[int] = None
 
     def to_dict(
         self, *, base_url: str, admin_base_url: str, now: float
@@ -161,10 +163,16 @@ class RegisteredApp:
             url = f"{base_url}/"
         else:
             url = f"{base_url}/apps/{self.app_id}/"
+        grpc_upstream = (
+            f"http://{self.grpc_upstream_host}:{self.grpc_upstream_port}"
+            if self.grpc_upstream_host and self.grpc_upstream_port
+            else None
+        )
         return {
             "app_id": self.app_id,
             "realm": self.realm,
             "upstream": f"http://{self.upstream_host}:{self.upstream_port}",
+            "grpc_upstream": grpc_upstream,
             "audience": sorted(self.audience),
             "generation": self.generation,
             "is_default": self.is_default,
@@ -304,6 +312,8 @@ class PlatformState:
                         "app_id": a.app_id,
                         "upstream_host": a.upstream_host,
                         "upstream_port": a.upstream_port,
+                        "grpc_upstream_host": a.grpc_upstream_host,
+                        "grpc_upstream_port": a.grpc_upstream_port,
                         "audience": sorted(a.audience),
                         "expires_at": a.expires_at,
                         "generation": a.generation,
@@ -328,10 +338,16 @@ class PlatformState:
             self._gen = int(raw.get("generation", 0))
             for item in raw.get("apps", []):
                 realm: Realm = "admin" if item.get("realm") == "admin" else "app"
+                grpc_host = item.get("grpc_upstream_host")
+                grpc_port = item.get("grpc_upstream_port")
                 app = RegisteredApp(
                     app_id=item["app_id"],
                     upstream_host=item["upstream_host"],
                     upstream_port=int(item["upstream_port"]),
+                    grpc_upstream_host=str(grpc_host) if grpc_host else None,
+                    grpc_upstream_port=int(grpc_port)
+                    if grpc_port is not None
+                    else None,
                     audience=frozenset(u.lower() for u in item["audience"]),
                     expires_at=float(item["expires_at"]),
                     generation=int(item["generation"]),
@@ -353,6 +369,7 @@ class PlatformState:
         is_default: bool,
         registered_by: str,
         realm: Realm = "app",
+        grpc_upstream: Optional[str] = None,
     ) -> RegisteredApp:
         if not isinstance(app_id, str) or not APP_ID_RE.match(app_id):
             raise ValueError("Field 'app_id' must match ^[a-z0-9][a-z0-9_-]{0,31}$.")
@@ -363,6 +380,10 @@ class PlatformState:
                 "Admin-realm apps cannot be default App Origin routes (S29)."
             )
         host, port = validate_upstream_url(upstream)
+        grpc_host: Optional[str] = None
+        grpc_port: Optional[int] = None
+        if grpc_upstream is not None and str(grpc_upstream).strip():
+            grpc_host, grpc_port = validate_upstream_url(str(grpc_upstream))
         if (
             not isinstance(audience, list)
             or not audience
@@ -389,6 +410,8 @@ class PlatformState:
                 app_id=app_id,
                 upstream_host=host,
                 upstream_port=port,
+                grpc_upstream_host=grpc_host,
+                grpc_upstream_port=grpc_port,
                 audience=frozenset(u.strip().lower() for u in audience),
                 expires_at=self.clock() + ttl_seconds,
                 generation=self._gen,
@@ -436,6 +459,49 @@ class PlatformState:
                     if app.realm == "app" and app.is_default:
                         return app, path
             return None, path
+
+    def resolve_grpc_route(
+        self,
+        method: str,
+        *,
+        app_hint: Optional[str] = None,
+        realm: Realm = "app",
+    ) -> Optional[RegisteredApp]:
+        """Resolve a gRPC method (`/pkg.Service/Rpc`) to a registered gRPC-enabled app."""
+        with self._lock:
+            if app_hint:
+                app = self._apps.get(app_hint.strip().lower())
+                if (
+                    app is not None
+                    and app.realm == realm
+                    and app.grpc_upstream_host
+                    and app.grpc_upstream_port
+                ):
+                    return app
+                return None
+
+            # Infer app_id from gRPC package prefix (e.g. /plex.v1.PlexService/GetDay -> plex)
+            pkg = method.lstrip("/").split("/", 1)[0].split(".", 1)[0].lower()
+            if pkg:
+                app = self._apps.get(pkg)
+                if (
+                    app is not None
+                    and app.realm == realm
+                    and app.grpc_upstream_host
+                    and app.grpc_upstream_port
+                ):
+                    return app
+
+            if realm == "app":
+                for app in self._apps.values():
+                    if (
+                        app.realm == "app"
+                        and app.is_default
+                        and app.grpc_upstream_host
+                        and app.grpc_upstream_port
+                    ):
+                        return app
+            return None
 
 
 def _send_json(
@@ -973,6 +1039,7 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
                 is_default=bool(body.get("is_default", False)),
                 registered_by=principal,
                 realm=body.get("realm", "app"),
+                grpc_upstream=body.get("grpc_upstream"),
             )
         except (ValueError, TypeError, json.JSONDecodeError) as err:
             self.server.state.audit(
@@ -1192,6 +1259,7 @@ def main() -> None:
     trusted_edge = os.environ.get("PLATFORM_TRUSTED_EDGE_HOST")
     control_port = int(os.environ.get("PLATFORM_CONTROL_PORT", "8091"))
     proxy_port = int(os.environ.get("PLATFORM_PROXY_PORT", "8090"))
+    grpc_proxy_port = int(os.environ.get("PLATFORM_GRPC_PROXY_PORT", "8092"))
 
     state = PlatformState(
         admin_token=admin_token,
@@ -1206,6 +1274,17 @@ def main() -> None:
     control_srv = ControlPlaneServer(("0.0.0.0", control_port), state)
     proxy_srv = DataPlaneProxyServer(("0.0.0.0", proxy_port), state)
 
+    grpc_srv = None
+    if grpc_proxy_port > 0:
+        from gateway_stack.control.grpc_proxy import GrpcDataPlaneServer
+
+        grpc_srv = GrpcDataPlaneServer(f"0.0.0.0:{grpc_proxy_port}", state)
+        grpc_srv.start()
+        print(
+            f"platform-grpc h2c data plane listening on 0.0.0.0:{grpc_srv.bound_port}",
+            flush=True,
+        )
+
     t_ctrl = threading.Thread(target=control_srv.serve_forever, daemon=True)
     t_ctrl.start()
     print(f"platform-control API listening on 0.0.0.0:{control_port}", flush=True)
@@ -1213,7 +1292,11 @@ def main() -> None:
         f"platform-proxy streaming data plane listening on 0.0.0.0:{proxy_port}",
         flush=True,
     )
-    proxy_srv.serve_forever()
+    try:
+        proxy_srv.serve_forever()
+    finally:
+        if grpc_srv is not None:
+            grpc_srv.stop(1.0)
 
 
 if __name__ == "__main__":

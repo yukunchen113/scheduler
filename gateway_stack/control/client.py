@@ -63,19 +63,19 @@ class PlatformClient:
         ttl_seconds: int = 86400,
         is_default: bool = False,
         realm: str = "app",
+        grpc_upstream: Optional[str] = None,
     ) -> dict[str, Any]:
-        return self._req(
-            "POST",
-            "/v1/apps",
-            {
-                "app_id": app_id,
-                "upstream": upstream,
-                "audience": audience,
-                "ttl_seconds": ttl_seconds,
-                "is_default": is_default,
-                "realm": realm,
-            },
-        )
+        body: dict[str, Any] = {
+            "app_id": app_id,
+            "upstream": upstream,
+            "audience": audience,
+            "ttl_seconds": ttl_seconds,
+            "is_default": is_default,
+            "realm": realm,
+        }
+        if grpc_upstream:
+            body["grpc_upstream"] = grpc_upstream
+        return self._req("POST", "/v1/apps", body)
 
     def revoke_app(self, app_id: str) -> dict[str, Any]:
         return self._req("DELETE", f"/v1/apps/{app_id}")
@@ -105,6 +105,11 @@ def main() -> None:
     reg.add_argument("--ttl", type=int, default=86400)
     reg.add_argument("--default", action="store_true")
     reg.add_argument("--realm", choices=["app", "admin"], default="app")
+    reg.add_argument(
+        "--grpc-upstream",
+        default=None,
+        help="Optional gRPC upstream (e.g. http://plex-app:50051)",
+    )
 
     rev = sub.add_parser("revoke")
     rev.add_argument("app_id")
@@ -127,6 +132,7 @@ def main() -> None:
             ttl_seconds=args.ttl,
             is_default=args.default,
             realm=args.realm,
+            grpc_upstream=args.grpc_upstream,
         )
     else:
         out = client.revoke_app(args.app_id)

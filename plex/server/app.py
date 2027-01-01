@@ -747,8 +747,24 @@ def main() -> None:
         require_https=require_https,
         kill_switch_file=Path(ks_env) if ks_env else None,
     )
+    grpc_port = int(os.environ.get("PLEX_GRPC_PORT", "50051"))
+    grpc_server = None
+    if grpc_port > 0:
+        from plex.server.grpc_server import PlexGrpcServer
+
+        grpc_server = PlexGrpcServer(f"{bind_host}:{grpc_port}", server)
+        grpc_server.start()
+        print(
+            f"plex-app gRPC server listening on {bind_host}:{grpc_server.bound_port}",
+            flush=True,
+        )
+
     print(f"plex-app listening on {bind_host}:{bind_port}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        if grpc_server is not None:
+            grpc_server.stop(1.0)
 
 
 if __name__ == "__main__":

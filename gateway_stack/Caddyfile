@@ -1,15 +1,19 @@
 # Standalone Security Platform Edge (Caddy v2) — decoupled from all applications.
 #
 # Supports HTTP Request/Response (arbitrary streaming binary blobs up to 50MB),
-# Server-Sent Events (SSE with flush_interval -1), and WebSockets (101 Upgrade).
+# Server-Sent Events (SSE with flush_interval -1), WebSockets (101 Upgrade),
+# and native HTTP/2 gRPC (h2c to platform-control:8092).
 #
-# :8443 (App Origin, via Tailscale Serve :443)  -> platform-control:8090 (Data-Plane Proxy)
+# :8443 (App Origin, via Tailscale Serve :443)  -> platform-control:8090 (HTTP/SSE/WS) & :8092 (h2c gRPC)
 # :8444 (Admin Origin, via Tailscale Serve :8444) -> platform-control:8091 (Control API /v1/* + admin-realm /apps/*)
 
 {
 	admin off
 	auto_https off
 	persist_config off
+	servers {
+		protocols h1 h2 h2c
+	}
 }
 
 (security_headers_https) {
@@ -24,7 +28,7 @@
 	}
 }
 
-# 1. App Data-Plane Origin (:8443) — blobs, SSE, WebSockets
+# 1. App Data-Plane Origin (:8443) — blobs, SSE, WebSockets, and native HTTP/2 gRPC
 :8443 {
 	import security_headers_https
 	request_body {
@@ -44,6 +48,18 @@
 	@unauthorized_user not header Tailscale-User-Login {$PLATFORM_OWNER_EMAIL}
 	handle @unauthorized_user {
 		respond 401
+	}
+
+	@grpc header Content-Type application/grpc*
+	handle @grpc {
+		reverse_proxy h2c://platform-control:8092 {
+			flush_interval -1
+			header_up -X-Auth-Request-User
+			header_up -X-Auth-Request-Email
+			header_up -X-Forwarded-User
+			header_up -X-Plex-Verified-User
+			header_up X-Platform-User {http.request.header.Tailscale-User-Login}
+		}
 	}
 
 	handle {

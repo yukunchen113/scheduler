@@ -15,6 +15,7 @@ Every registered route supports arbitrary binary or text payloads with zero appl
 | **HTTP Request / Response** | Streaming binary blobs up to 50 MB (`Content-Length` or `Transfer-Encoding: chunked`), 64 KB chunks, zero full-body RAM buffering | Checked before dispatch and during streaming |
 | **Server-Sent Events (SSE)** | `text/event-stream` forwarded chunk-by-chunk (`flush_interval -1`, immediate flush) | Active streams cut off within `<= 0.25s` of revoke, lease expiry, or `KILL_SWITCH` |
 | **WebSockets** | Full-duplex `101 Switching Protocols` bidirectional frame tunnel | Active tunnels closed within `<= 0.25s` of revoke, lease expiry, or `KILL_SWITCH` |
+| **gRPC (HTTP/2 `h2c`)** | Schema-agnostic raw binary gRPC (`:8092`) supporting Unary, Server-Streaming, Client-Streaming, and Bidi-Streaming (Protobuf or Pydantic-over-gRPC) | Active streams canceled within `<= 0.25s` of revoke, lease expiry, or `KILL_SWITCH` |
 
 ---
 
@@ -22,10 +23,10 @@ Every registered route supports arbitrary binary or text payloads with zero appl
 
 | Origin | Port | Serves | Network |
 | :--- | :--- | :--- | :--- |
-| **App Origin** | `:443` (`platform-caddy:8443 -> platform-control:8090`) | `realm="app"` routes (`/` for default app, `/apps/<id>/...` for others); `/admin/*` blocked (`403`) | `gateway_apps` (`internal: true`) |
+| **App Origin** | `:443` (`platform-caddy:8443 -> platform-control:8090` HTTP/SSE/WS & `:8092` h2c gRPC) | `realm="app"` routes (`/` for default app, `/apps/<id>/...` for others, `/pkg.Service/Rpc` for gRPC); `/admin/*` blocked (`403`) | `gateway_apps` (`internal: true`) |
 | **Admin Origin** | `:8444` (`platform-caddy:8444 -> platform-control:8091`) | Control API (`/v1/*`) + `realm="admin"` routes (`/apps/<id>/...`, e.g., `plex-broker`) | `gateway_admin` (`internal: true`) |
 
-`platform-control` also enforces `PLATFORM_TRUSTED_EDGE_HOST=platform-caddy`, rejecting (`403 untrusted_edge`) any direct lateral TCP connection from `gateway_apps` or `gateway_admin` containers trying to bypass Caddy and forge identity headers.
+`platform-control` also enforces `PLATFORM_TRUSTED_EDGE_HOST=platform-caddy` on HTTP (`:8090/:8091`) and gRPC (`:8092`), rejecting (`403` / `PERMISSION_DENIED`) any direct lateral TCP connection from `gateway_apps` or `gateway_admin` containers trying to bypass Caddy and forge identity headers.
 
 ---
 
@@ -37,13 +38,13 @@ All endpoints (except `/v1/health`) require `Authorization: Bearer <admin_token>
 | :--- | :--- |
 | `GET /v1/health` | Health, kill-switch status, count of registered apps |
 | `GET /v1/apps` | List active apps (both `app` and `admin` realms), leases, generations, and URLs |
-| `POST /v1/apps` | Register or update a route (SSRF-validated `http://<service>:<port>`, `realm`: `app\|admin`, lease TTL, explicit audience) |
-| `DELETE /v1/apps/{app_id}` | Immediately revoke a route and terminate any open SSE/WebSocket streams |
+| `POST /v1/apps` | Register or update a route (SSRF-validated `http://<service>:<port>`, optional `grpc_upstream`, `realm`: `app\|admin`, lease TTL, explicit audience) |
+| `DELETE /v1/apps/{app_id}` | Immediately revoke a route and terminate any open SSE, WebSocket, or gRPC streams |
 | `GET /v1/audit` | Authoritative JSONL audit log of all registrations, revocations, and denials |
 
 ---
 
-## Running & Registering Apps (e.g., Plex)
+## Running & Registering Apps (e.g., Plex HTTP + gRPC)
 
 1. **Start the standalone gateway once per host** (reuses `plan_and_execute_tailscale_state` by default when migrating from Phase 2):
    ```bash
@@ -59,12 +60,13 @@ All endpoints (except `/v1/health`) require `Authorization: Bearer <admin_token>
    docker compose --env-file ~/.config/plex/tailscale.env -f docker-compose.plex-app.yml up -d --build
    ```
 
-3. **Register the app (`realm=app`) and optional admin service (`realm=admin`)**:
+3. **Register the app (`realm=app`, HTTP + gRPC) and optional admin service (`realm=admin`)**:
    ```bash
    python3 -m gateway_stack.control.client \
      --url "https://${PLEX_TAILSCALE_HOST}:8444" \
      --token-file ~/.config/plex/server-secrets/admin_token \
-     register plex http://plex-app:8081 "${PLEX_OWNER_EMAIL}" --ttl 604800 --default
+     register plex http://plex-app:8081 "${PLEX_OWNER_EMAIL}" \
+     --grpc-upstream http://plex-app:50051 --ttl 604800 --default
 
    python3 -m gateway_stack.control.client \
      --url "https://${PLEX_TAILSCALE_HOST}:8444" \
@@ -72,7 +74,14 @@ All endpoints (except `/v1/health`) require `Authorization: Bearer <admin_token>
      register plex-broker http://plex-broker:8082 "${PLEX_OWNER_EMAIL}" --ttl 604800 --realm admin
    ```
 
-4. **Revoke anytime** (cuts open SSE/WebSocket streams immediately):
+4. **Call Plex over TLS gRPC through the Tailscale Gateway**:
+   ```bash
+   python3 -m plex.server.grpc_client --target "${PLEX_TAILSCALE_HOST}:443" health
+   python3 -m plex.server.grpc_client --target "${PLEX_TAILSCALE_HOST}:443" days
+   python3 -m plex.server.grpc_client --target "${PLEX_TAILSCALE_HOST}:443" google-tasks
+   ```
+
+5. **Revoke anytime** (cuts open SSE, WebSocket, and gRPC streams immediately):
    ```bash
    python3 -m gateway_stack.control.client \
      --url "https://${PLEX_TAILSCALE_HOST}:8444" \
