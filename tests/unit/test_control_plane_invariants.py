@@ -514,6 +514,20 @@ def test_sbx_compute_provider_fail_closed_posture_and_mountless_create():
     with pytest.raises(RuntimeError, match="S24 gate failed"):
         SbxComputeProvider(runner=ssh_on_runner).provision(spec)
 
+    # S09: Disabled kit.requireSignature MUST fail closed
+    def unsigned_kit_runner(cmd):
+        if cmd[1] == "version":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="sbx version v0.57.0\n", stderr=""
+            )
+        if cmd[1:3] == ["settings", "get"]:
+            val = "off" if cmd[3] == "skills.defaultMode" else "false"
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{val}\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    with pytest.raises(RuntimeError, match="kit.requireSignature"):
+        SbxComputeProvider(runner=unsigned_kit_runner).provision(spec)
+
     # Hardened posture passes and issues strictly mountless --skills=off create
     recorded: list[list[str]] = []
 
@@ -524,7 +538,14 @@ def test_sbx_compute_provider_fail_closed_posture_and_mountless_create():
                 cmd, 0, stdout="sbx version v0.57.0\n", stderr=""
             )
         if cmd[1:3] == ["settings", "get"]:
-            val = "off" if cmd[3] == "skills.defaultMode" else "false"
+            expected_map = {
+                "ssh.agentForwardingEnabled": "false",
+                "skills.defaultMode": "off",
+                "browser.enabled": "false",
+                "kit.requireSignature": "true",
+                "kit.allowLocalKits": "false",
+            }
+            val = expected_map.get(cmd[3], "false")
             return subprocess.CompletedProcess(cmd, 0, stdout=f"{val}\n", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 

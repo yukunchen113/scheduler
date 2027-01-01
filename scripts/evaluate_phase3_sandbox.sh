@@ -46,6 +46,25 @@ sys.exit(0 if cur >= req else 1)
   || fail "S27 BLOCKED: sbx version $sbx_ver < 0.55.0. Upgrade before running untrusted agents!"
 
 # ---------------------------------------------------------------------------
+# S09 — Verify macOS code signature on Sbx.app & kit signature enforcement
+# ---------------------------------------------------------------------------
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  sbx_real="$(python3 -c 'import os, shutil; print(os.path.realpath(shutil.which("sbx")))')"
+  app_bundle="${sbx_real%/Contents/MacOS/sbx}"
+  if [[ "$app_bundle" == *.app ]]; then
+    codesign --verify --deep --strict "$app_bundle" 2>/dev/null \
+      && pass "S09 macOS codesign --verify --deep --strict passed on $app_bundle" \
+      || fail "S09 BLOCKER: Sbx.app failed macOS code-signature verification!"
+  fi
+fi
+
+req_sig="$(sbx settings get kit.requireSignature 2>/dev/null | tr -d '\r\n')"
+allow_local="$(sbx settings get kit.allowLocalKits 2>/dev/null | tr -d '\r\n')"
+[[ "$req_sig" == "true" && "$allow_local" == "false" ]] \
+  && pass "S09 sbx enforces kit.requireSignature=true and kit.allowLocalKits=false" \
+  || fail "S09 BLOCKER: expected kit.requireSignature=true & kit.allowLocalKits=false (got $req_sig / $allow_local)"
+
+# ---------------------------------------------------------------------------
 # S26 — Inspect effective global/kit network policy before creating any sandbox
 # ---------------------------------------------------------------------------
 echo "--- Effective sbx policy (S26) ---"

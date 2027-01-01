@@ -78,6 +78,8 @@ class SbxComputeProvider:
             "ssh.agentForwardingEnabled": "false",
             "skills.defaultMode": "off",
             "browser.enabled": "false",
+            "kit.requireSignature": "true",
+            "kit.allowLocalKits": "false",
         }
         for key, expected in required_settings.items():
             res = self._runner([self._sbx, "settings", "get", key])
