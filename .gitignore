@@ -60,3 +60,9 @@ cache_files/
 build/
 dist/
 plex.egg-info/
+frontend/.expo/
+frontend/dist/
+frontend/web-build/
+frontend/.env.local
+frontend/ios/
+frontend/android/
